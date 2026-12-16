@@ -172,24 +172,19 @@ mod tests {
     }
 
     #[test]
-    fn selects_the_top_priority_candidate_with_no_learned_signal() {
+    fn selects_first_available_in_configured_order_until_a_known_outcome() {
         let selector =
             MeshModelSelector::new(&names(&["phi4:3.8b", "deepseek-r1:8b", "llama3.3:8b"]));
-        // All three available, tau low enough (0.3) with a clear bias gap
-        // (2.0 per rank) that the top-priority candidate should win
-        // essentially every draw — sweep seeds to confirm it's not luck.
-        let mut top_wins = 0;
-        for _ in 0..50 {
-            if selector.select(&names(&["phi4:3.8b", "deepseek-r1:8b", "llama3.3:8b"]))
-                == Some("phi4:3.8b".to_string())
-            {
-                top_wins += 1;
-            }
+        let reversed = names(&["llama3.3:8b", "deepseek-r1:8b", "phi4:3.8b"]);
+        let subset = &reversed[..2];
+        for _ in 0..4096 {
+            assert_eq!(selector.select(&reversed).as_deref(), Some("phi4:3.8b"));
         }
-        assert!(
-            top_wins >= 48,
-            "expected the top-priority candidate to dominate, got {top_wins}/50"
-        );
+        selector.record_outcome("unconfigured", true, 10);
+        assert_eq!(selector.last_recorded_latency_ms("unconfigured"), None);
+        for _ in 0..4096 {
+            assert_eq!(selector.select(subset).as_deref(), Some("deepseek-r1:8b"));
+        }
     }
 
     #[test]
@@ -230,12 +225,15 @@ mod tests {
     }
 
     #[test]
-    fn record_outcome_for_unknown_model_is_a_no_op() {
-        let selector = MeshModelSelector::new(&names(&["phi4:3.8b"]));
-        selector.record_outcome("not-a-configured-model", true, 10); // must not panic
+    fn records_the_latest_latency_for_each_known_model() {
+        let selector = MeshModelSelector::new(&names(&["phi4:3.8b", "deepseek-r1:8b"]));
+        selector.record_outcome("phi4:3.8b", true, 12);
+        selector.record_outcome("deepseek-r1:8b", true, 42);
+        selector.record_outcome("phi4:3.8b", false, 1000);
+        assert_eq!(selector.last_recorded_latency_ms("phi4:3.8b"), Some(1000));
         assert_eq!(
-            selector.select(&names(&["phi4:3.8b"])),
-            Some("phi4:3.8b".to_string())
+            selector.last_recorded_latency_ms("deepseek-r1:8b"),
+            Some(42)
         );
     }
 }
