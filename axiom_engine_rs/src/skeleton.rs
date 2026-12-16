@@ -1958,11 +1958,20 @@ impl Point {
     #[test]
     fn ranked_keeps_dollar_and_unicode_names_distinct_from_ascii_substrings() {
         for language in ["ts", "js", ""] {
-            for name in ["$id", "id$", "πid", "idπ"] {
+            for name in [
+                "$id",
+                "id$",
+                "πid",
+                "idπ",
+                "id\u{301}",
+                "id\u{ff3f}",
+                "id\u{200c}",
+                "id\u{200d}",
+            ] {
                 let src = format!(
                     "function caller() {{ return {name}(42); }}\n\
-                     function {name}(x) {{ return x; }}\n\
-                     function id() {{ return 0; }}"
+                     function id() {{ return 0; }}\n\
+                     function {name}(x) {{ return x; }}"
                 );
                 let out = skeletonize_ranked(&src, language, Some(5));
                 assert!(
@@ -1975,9 +1984,9 @@ impl Point {
 
     #[test]
     fn ranked_preserves_unicode_at_python_name_boundaries() {
-        for name in ["café", "πsum", "π"] {
+        for name in ["café", "πsum", "π", "cafe\u{301}"] {
             let src =
-                format!("def caller():\n    return {name}(42)\ndef {name}(n):\n    return n\n");
+                format!("def caller():\n    return {name}(42)\ndef cafe(n):\n    return 0\ndef {name}(n):\n    return n\n");
             let out = skeletonize_ranked(&src, "python", Some(5));
             assert!(out.starts_with(&format!("def {name}(")), "{out}");
         }
