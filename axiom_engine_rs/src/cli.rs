@@ -18,6 +18,8 @@ pub struct AxiomCli {
 pub enum AxiomCommand {
     /// Scaffold ~/.axiom with config, logs, run state, and model cache paths.
     Init(InitArgs),
+    /// Import legacy memory, tasks and master vibe from the current project into user state.
+    ImportState,
     /// Manage the background Neural VFS and swarm listener daemon.
     Daemon {
         #[command(subcommand)]

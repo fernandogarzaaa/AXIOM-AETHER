@@ -228,20 +228,20 @@ impl StatePaths {
 /// neither present the preferred path is returned (the pipeline then starts
 /// from random weights, as before). An explicit `--checkpoint` is returned
 /// unchanged.
-pub fn resolve_kernel_checkpoint(cli_checkpoint: &str, scope: StateScope) -> String {
+pub fn resolve_kernel_checkpoint(cli_checkpoint: Option<&str>, scope: StateScope) -> String {
     let user = AxiomPaths::discover().ok().map(|p| p.kernel_path);
     resolve_kernel_with(cli_checkpoint, scope, user.as_deref(), |p| p.is_file())
 }
 
 /// [`resolve_kernel_checkpoint`] with the home and filesystem passed in.
 pub fn resolve_kernel_with(
-    cli_checkpoint: &str,
+    cli_checkpoint: Option<&str>,
     scope: StateScope,
     user_kernel: Option<&Path>,
     exists: impl Fn(&Path) -> bool,
 ) -> String {
-    if cli_checkpoint != DEFAULT_CHECKPOINT_PATH {
-        return cli_checkpoint.to_string();
+    if let Some(path) = cli_checkpoint {
+        return path.to_string();
     }
     let cwd = Path::new(DEFAULT_CHECKPOINT_PATH);
     let order: Vec<&Path> = match (scope, user_kernel) {
@@ -271,7 +271,7 @@ pub fn legacy_memory_notice(cwd: &Path, memory_dir: &Path) -> Option<String> {
     }
     let has_records = fs::read_dir(&legacy).ok()?.flatten().any(|e| {
         let p = e.path();
-        p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
+        p.is_file() && e.file_name().as_encoded_bytes().ends_with(b".jsonl")
     });
     has_records.then(|| {
         format!(
@@ -1540,7 +1540,7 @@ mod tests {
         let none = |_: &Path| false;
         let user_s = user.to_string_lossy().into_owned();
         let pick = |scope, exists: &dyn Fn(&Path) -> bool| {
-            resolve_kernel_with(DEFAULT_CHECKPOINT_PATH, scope, Some(&user), exists)
+            resolve_kernel_with(None, scope, Some(&user), exists)
         };
 
         assert_eq!(pick(StateScope::User, &both), user_s);
@@ -1551,13 +1551,22 @@ mod tests {
         assert_eq!(pick(StateScope::WorkingDir, &none), DEFAULT_CHECKPOINT_PATH);
         // No home: the working-directory file, as before.
         assert_eq!(
-            resolve_kernel_with(DEFAULT_CHECKPOINT_PATH, StateScope::User, None, none),
+            resolve_kernel_with(None, StateScope::User, None, none),
             DEFAULT_CHECKPOINT_PATH
         );
         // An explicit --checkpoint is never replaced.
         assert_eq!(
-            resolve_kernel_with("my.bin", StateScope::User, Some(&user), both),
+            resolve_kernel_with(Some("my.bin"), StateScope::User, Some(&user), both),
             "my.bin"
+        );
+        assert_eq!(
+            resolve_kernel_with(
+                Some(DEFAULT_CHECKPOINT_PATH),
+                StateScope::User,
+                Some(&user),
+                both
+            ),
+            DEFAULT_CHECKPOINT_PATH
         );
     }
 

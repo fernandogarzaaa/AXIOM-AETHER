@@ -27,7 +27,10 @@ releases are described on the GitHub Releases page.
 - Upgrading: memory an older release wrote into `<repo>/checkpoints/memory`
   is not read any more, and the MCP server says so on stderr when it starts
   in such a repo. docs/MCP-CLIENTS.md ("Moving existing memory") has the
-  commands that merge it into `~/.axiom/`.
+  `axiom import-state` command to merge it into `~/.axiom/`. Repeating the
+  import preserves claims, completed tasks and deleted memories. Concurrent
+  servers now serialize writes and keep project scopes separate even when
+  their filenames coincide. An explicit `--checkpoint` pins the named file.
 - docs/MCP-CLIENTS.md told you to `pip install axiom-engine`, the separate
   pure-Python reference package; the package that ships the `axiom` binary is
   `axiom-aether`. Its registration examples (and docs/AGENT-SETUP.md's) no

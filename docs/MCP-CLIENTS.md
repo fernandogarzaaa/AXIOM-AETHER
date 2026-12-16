@@ -131,35 +131,27 @@ started in (`checkpoints/memory/`, `checkpoints/tasks/`,
 
 ### Moving existing memory
 
-Releases up to 0.7.0 wrote the stdio server's state into the project
-directory: `checkpoints/memory/`, `checkpoints/tasks/` and
-`axiom_master_vibe.bin`. The server no longer reads them there; when it
-starts in a project that still has `checkpoints/memory/*.jsonl` it says so on
-stderr. To carry that memory over, run this once from the root of each such
-project (on Windows, in Git Bash):
+Releases through 0.7.0 wrote memory and tasks under `checkpoints/` and
+`axiom_master_vibe.bin` in the project root. Stop the old server so those
+files stay still. From the root of each trusted project, run
 
 ```bash
-mkdir -p ~/.axiom/memory ~/.axiom/tasks
-for f in checkpoints/memory/*.jsonl; do
-  [ -e "$f" ] || continue
-  cat "$f" >> ~/.axiom/memory/"$(basename "$f")"
-done
-for f in checkpoints/tasks/*.jsonl; do
-  [ -e "$f" ] || continue
-  cat "$f" >> ~/.axiom/tasks/"$(basename "$f")"
-done
-if [ -e axiom_master_vibe.bin ] && [ ! -e ~/.axiom/axiom_master_vibe.bin ]; then
-  cp axiom_master_vibe.bin ~/.axiom/
-fi
+axiom import-state
 ```
 
-Every store file is an append-only log with unique record ids, so appending
-several projects' files into one store merges them. Run it once per project: a
-second run appends the same entries again. There is only one master vibe, so
-the first project's is kept. Once `axiom_recall` finds your old memories you
-can delete `checkpoints/memory/`, `checkpoints/tasks/` and
-`axiom_master_vibe.bin` from the project -- unless you also run the HTTP
-server from it, which still uses those paths.
+The command reads `checkpoints/memory/*.jsonl`, `checkpoints/tasks/*.jsonl`
+and the master vibe. It writes to the same locations as the stdio server,
+including any overrides in the table above. Leave the overrides unset to
+import into `~/.axiom/`.
+
+You can repeat the command. Existing memory IDs within a scope and existing
+graph relationships keep their history, including deletions. Tasks merge by
+channel and ID. A completed task stays completed and a claimed task keeps
+its owner on a retry. The first master vibe wins.
+
+The command leaves the originals in place. Check `axiom_recall` and
+`axiom_list_tasks` before archiving them. The HTTP server still uses the
+project files by default.
 
 To keep using a project-local store instead, set the variable to an absolute
 path in the server's `env`, for example
