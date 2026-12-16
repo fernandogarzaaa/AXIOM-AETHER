@@ -625,7 +625,12 @@ fn capture_block(lines: &[&str], start: usize) -> String {
 pub fn expand_symbol(source: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
     find_declaration(&lines, name, |line| {
-        is_decl(line.trim_start()) && extract_decl_name(line).as_deref() == Some(name)
+        // The binding sits before any `=`; `const int cached = target();`
+        // calls `target`, it does not declare it.
+        let binding = line.split('=').next().unwrap_or(line);
+        is_decl(line.trim_start())
+            && extract_decl_name(line).as_deref() == Some(name)
+            && contains_symbol(binding, name)
     })
     .or_else(|| find_declaration(&lines, name, |line| contains_symbol(line, name)))
 }
@@ -1707,6 +1712,20 @@ mod tests {
         assert_eq!(
             expand_symbol(mention_only, "verify").as_deref(),
             Some("    verify(x).map_err(|e| {\n        e\n    });")
+        );
+    }
+
+    #[test]
+    fn expand_symbol_does_not_answer_with_an_initializer_call() {
+        let src = "int target() {\n    return 7;\n}\nconst int cached = target();\n";
+        assert_eq!(
+            expand_symbol(src, "target").as_deref(),
+            Some("int target() {\n    return 7;\n}")
+        );
+        let ts = "const cached = target();\nexport const target = (x = 1) => x;\n";
+        assert_eq!(
+            expand_symbol(ts, "target").as_deref(),
+            Some("export const target = (x = 1) => x;")
         );
     }
 

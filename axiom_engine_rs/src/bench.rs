@@ -82,12 +82,23 @@ fn keyword_binding(line: &str, kw: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// True when `declaration` (the first line of an expanded block) binds
-/// `symbol` itself, not merely mentions it.
+/// True when the leading declaration of `declaration` (the first line of an
+/// expanded block) binds `symbol` itself. A keyword later on the line, in the
+/// body or a comment, does not count.
 fn declares(declaration: &str, symbol: &str) -> bool {
-    DECL_KEYWORDS
+    let leading = DECL_KEYWORDS
         .iter()
-        .any(|kw| keyword_binding(declaration, kw).as_deref() == Some(symbol))
+        .filter_map(|kw| {
+            let at = declaration.match_indices(kw).find(|(i, _)| {
+                !declaration[..*i]
+                    .chars()
+                    .last()
+                    .is_some_and(is_binding_char)
+            })?;
+            Some((at.0, *kw))
+        })
+        .min_by_key(|(i, _)| *i);
+    leading.is_some_and(|(i, kw)| keyword_binding(&declaration[i..], kw).as_deref() == Some(symbol))
 }
 
 /// Extract the candidate symbols from a digest, skipping comment content.
@@ -395,6 +406,21 @@ struct RealStruct { … }";
                 assert_eq!(failures[0].symbol, name);
             }
         }
+    }
+
+    #[test]
+    fn only_the_leading_declaration_counts_as_recovered() {
+        let caller = "fn caller() { target::<u8>(); /* struct target */ }";
+        assert!(!declares(caller, "target"));
+        assert!(declares(caller, "caller"));
+        assert!(declares("pub fn target<T>() {}", "target"));
+        assert!(declares("export class target { fn other() {} }", "target"));
+        assert!(!declares("export class other { fn target() {} }", "target"));
+        let src = format!("{caller}\nfn target<T>() {{}}");
+        let digest = "fn target<T>() { … }";
+        let failures = unrecovered_in_file(&src, digest, Path::new("lib.rs"));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].symbol, "target");
     }
 
     #[test]

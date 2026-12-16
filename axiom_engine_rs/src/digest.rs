@@ -80,8 +80,9 @@ fn skeleton_digest(text: &str, budget_tokens: usize, rank: Ranker) -> String {
 }
 
 impl SkeletonDigestor {
-    /// Digest for a rebase preview. It keeps the d5d3c1a ranking so replaying a
-    /// stored page reproduces the bytes an earlier version forwarded.
+    /// Digest for every forwarded CVM page preview (digest admission and
+    /// rebase). It keeps the d5d3c1a ranking so replaying a stored page
+    /// reproduces the bytes this or an earlier version forwarded.
     pub fn frozen_preview(&self, text: &str, budget_tokens: usize) -> String {
         skeleton_digest(
             text,
