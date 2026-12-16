@@ -835,24 +835,22 @@ fn extract_symbols_rust(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
 /// Heuristic declaration name from a source line, mirroring `is_decl`'s
 /// prefix stripping. `fn add(a: i32)` -> `add`; `class Foo:` -> `Foo`.
 fn extract_decl_name(line: &str) -> Option<String> {
-    let mut s = line.trim_start();
-    // Strip stacked visibility/async prefixes (same as is_decl).
-    loop {
-        let mut changed = false;
-        for p in VIS_PREFIXES {
-            if let Some(rest) = s.strip_prefix(p) {
-                s = rest.trim_start();
-                changed = true;
-            }
-        }
-        if let Some(rest) = s.strip_prefix("pub(") {
-            if let Some(i) = rest.find(')') {
-                s = rest[i + 1..].trim_start();
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
+    let mut s = strip_decl_prefix(line.trim_start());
+    let binding = if let Some(rest) = s.strip_prefix("function ") {
+        rest.split_once(['<', '('])
+    } else {
+        s.strip_prefix("const ")
+            .and_then(|rest| rest.split_once(['=', ':']))
+            .filter(|(_, tail)| !tail.starts_with(':'))
+    };
+    if let Some((name, _)) = binding {
+        let name = name.trim();
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        {
+            return Some(name.to_string());
         }
     }
     // Case 1: parameter list present — name is the identifier before '('.
@@ -1910,6 +1908,18 @@ impl Point {
             Some("add".to_string())
         );
         assert_eq!(extract_decl_name("class Foo:"), Some("Foo".to_string()));
+        assert_eq!(
+            extract_decl_name("const std::string label() {"),
+            Some("label".to_string())
+        );
+        assert_eq!(
+            extract_decl_name("function $id<T>(x: T) {"),
+            Some("$id".to_string())
+        );
+        assert_eq!(
+            extract_decl_name("const π = Math.acos(-1);"),
+            Some("π".to_string())
+        );
         assert_eq!(
             extract_decl_name("    async handle(req, res) {"),
             Some("handle".to_string())
