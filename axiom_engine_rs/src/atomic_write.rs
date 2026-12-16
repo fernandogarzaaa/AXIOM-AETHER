@@ -21,6 +21,22 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Hold the returned handle throughout a read-modify-replace operation.
+/// Locking the data file loses exclusion when a rename changes its inode.
+pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = directory_of(path) {
+        fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Distinguishes the scratch files of concurrent writers in one process.
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 

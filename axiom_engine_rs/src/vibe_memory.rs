@@ -19,7 +19,6 @@
 //! * **First commit seeds** the master directly from the session (no averaging
 //!   against an empty / identity master), so early structure isn't diluted.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Result, Tensor};
@@ -128,6 +127,13 @@ impl MasterVibe {
 
     fn try_load(&self) -> Result<Vec<Tensor>> {
         let map = candle_core::safetensors::load(&self.path, &self.device)?;
+        if map.len() != self.n_layers {
+            return Err(candle_core::Error::Msg(format!(
+                "vibe file has {} layers, expected {}",
+                map.len(),
+                self.n_layers
+            )));
+        }
         let mut states = Vec::with_capacity(self.n_layers);
         for i in 0..self.n_layers {
             let key = Self::layer_key(i);
@@ -181,6 +187,11 @@ impl MasterVibe {
     /// `[d_model, d_model]`; a mismatch is rejected before any mutation so a bad
     /// session can never corrupt an existing master.
     pub fn commit_session(&mut self, session_states: &[Tensor]) -> Result<()> {
+        self.master = Some(self.merge(self.master.as_deref(), session_states)?);
+        Ok(())
+    }
+
+    fn merge(&self, master: Option<&[Tensor]>, session_states: &[Tensor]) -> Result<Vec<Tensor>> {
         if session_states.len() != self.n_layers {
             return Err(candle_core::Error::Msg(format!(
                 "session has {} layers, expected {}",
@@ -204,7 +215,7 @@ impl MasterVibe {
             }
         }
 
-        let merged = match &self.master {
+        let merged = match master {
             // First commit: seed directly from the session.
             None => session_states
                 .iter()
@@ -236,34 +247,44 @@ impl MasterVibe {
                 out
             }
         };
-        self.master = Some(merged);
-        Ok(())
+        Ok(merged)
     }
 
-    /// Serialise the master to disk. Writes to a temp file then renames so a
-    /// crash mid-write can never leave a half-written `axiom_master_vibe.bin`.
+    /// Replace the file with this snapshot. Use [`Self::commit_and_save`] to
+    /// merge a session with updates from other processes.
     /// No-op (returns `Ok`) when nothing has been committed yet.
     pub fn save(&self) -> Result<()> {
         let Some(master) = &self.master else {
             return Ok(());
         };
-        let mut map: HashMap<String, Tensor> = HashMap::with_capacity(master.len());
-        for (i, t) in master.iter().enumerate() {
-            map.insert(Self::layer_key(i), t.clone());
-        }
-        let tmp = self.path.with_extension("bin.tmp");
-        candle_core::safetensors::save(&map, &tmp)?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| candle_core::Error::Msg(format!("vibe rename failed: {e}")))?;
+        let _lock = crate::atomic_write::lock_for_update(&self.path)?;
+        self.write_snapshot(master)
+    }
+
+    fn write_snapshot(&self, master: &[Tensor]) -> Result<()> {
+        let layers = master
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (Self::layer_key(i), t));
+        let bytes = safetensors::serialize(layers, None)?;
+        crate::atomic_write::write_replacing_or_fail(&self.path, &bytes)?;
         eprintln!("[vibe] saved master vibe -> {}", self.path.display());
         Ok(())
     }
 
-    /// Commit then immediately persist. Convenience for the common
-    /// "session concluded" path.
+    /// Merge into the latest persisted master under a cross-process lock.
+    /// An incompatible file remains untouched.
     pub fn commit_and_save(&mut self, session_states: &[Tensor]) -> Result<()> {
-        self.commit_session(session_states)?;
-        self.save()
+        let _lock = crate::atomic_write::lock_for_update(&self.path)?;
+        let current = self
+            .path
+            .try_exists()?
+            .then(|| self.try_load())
+            .transpose()?;
+        let merged = self.merge(current.as_deref(), session_states)?;
+        self.write_snapshot(&merged)?;
+        self.master = Some(merged);
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -284,6 +305,7 @@ fn tensor_is_finite(tensor: &Tensor) -> Result<bool> {
 mod tests {
     use super::*;
     use candle_core::Device;
+    use std::collections::HashMap;
 
     fn eye_states(n: usize, d: usize, dev: &Device) -> Vec<Tensor> {
         (0..n)
@@ -350,6 +372,38 @@ mod tests {
         );
         let wrong = eye_states(1, 4, &dev); // only 1 layer, expected 2
         assert!(vibe.commit_session(&wrong).is_err());
+    }
+
+    #[test]
+    fn stale_writer_merges_with_the_latest_saved_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vibe.bin");
+        let dev = Device::Cpu;
+        let open = || MasterVibe::load_or_init(&path, 1, 2, &dev, 0.5);
+        let mut first = open();
+        let mut second = open();
+        let zeros = [Tensor::zeros((2, 2), DType::F32, &dev).unwrap()];
+        first.commit_and_save(&eye_states(1, 2, &dev)).unwrap();
+        second.commit_and_save(&zeros).unwrap();
+        first.commit_and_save(&zeros).unwrap();
+        let saved = open().prime_states().unwrap();
+        assert_eq!(
+            saved[0].flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            [0.25, 0.0, 0.0, 0.25]
+        );
+    }
+
+    #[test]
+    fn stale_writer_cannot_truncate_a_larger_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vibe.bin");
+        let dev = Device::Cpu;
+        let mut small = MasterVibe::load_or_init(&path, 1, 2, &dev, 0.5);
+        let mut large = MasterVibe::load_or_init(&path, 2, 2, &dev, 0.5);
+        large.commit_and_save(&eye_states(2, 2, &dev)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(small.commit_and_save(&eye_states(1, 2, &dev)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     #[test]
