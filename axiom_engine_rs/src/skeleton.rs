@@ -705,6 +705,9 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
     }
     let nf = n as f64;
     let mut rank = vec![1.0 / nf; n];
+    if adj.iter().all(Vec::is_empty) {
+        return rank;
+    }
     let teleport = (1.0 - damping) / nf;
     for _ in 0..iterations {
         let mut next = vec![teleport; n];
@@ -854,7 +857,7 @@ fn extract_symbols_rust(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
 /// Heuristic declaration name from a source line, mirroring `is_decl`'s
 /// prefix stripping. `fn add(a: i32)` -> `add`; `class Foo:` -> `Foo`.
 fn extract_decl_name(line: &str) -> Option<String> {
-    let mut s = strip_decl_prefix(line.trim_start());
+    let s = strip_decl_prefix(line.trim_start());
     let binding = if let Some(rest) = s.strip_prefix("function ") {
         rest.split_once(['<', '('])
     } else {
@@ -885,13 +888,13 @@ fn extract_decl_name(line: &str) -> Option<String> {
     }
     // Case 2: no parens, or keyword fallback — first identifier after the
     // declaration keyword. Skip `impl<...>` generics.
-    if let Some(rest) = s.strip_prefix("impl<") {
-        if let Some(gt) = rest.find('>') {
-            s = rest[gt + 1..].trim_start();
-        }
-    }
     for kw in DECL_KEYWORDS {
         if let Some(rest) = s.strip_prefix(kw) {
+            let rest = if kw == "impl<" {
+                rest.split_once('>')?.1
+            } else {
+                rest
+            };
             let mut toks = rest.split_whitespace();
             let mut tok = toks.next()?;
             if tok.starts_with('<') {
@@ -1956,7 +1959,7 @@ impl Point {
         );
         assert_eq!(extract_decl_name("class Foo:"), Some("Foo".to_string()));
         for (declaration, expected) in [
-            ("const int *find_item() {", "find_item"),
+            ("const int *find_item(int id = 0) {", "find_item"),
             ("type Callback = fn()", "Callback"),
             ("impl <T, U> Pair {", "Pair"),
             ("impl<T> Point {", "Point"),
