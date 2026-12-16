@@ -905,6 +905,8 @@ fn extract_decl_name(line: &str) -> Option<String> {
     if let Some(paren) = s.find('(') {
         let before = s[..paren].trim_end();
         if let Some(tok) = before.split_whitespace().last() {
+            // `fn target<T>(` binds `target`, not `target<T`.
+            let tok = tok.split('<').next().unwrap_or(tok);
             let name = tok.trim_matches(|c| !is_binding_char(c));
             if !name.is_empty() && !is_decl_keyword(name) {
                 return Some(name.to_string());
@@ -1726,6 +1728,15 @@ mod tests {
         assert_eq!(
             expand_symbol(ts, "target").as_deref(),
             Some("export const target = (x = 1) => x;")
+        );
+    }
+
+    #[test]
+    fn expand_symbol_binds_a_generic_rust_function_before_a_comment() {
+        let src = "fn caller() { target::<u8>(); }\nfn target<T>() -> u8 {\n    1\n}\n/*\nfn target() is documented here\n*/\n";
+        assert_eq!(
+            expand_symbol(src, "target").as_deref(),
+            Some("fn target<T>() -> u8 {\n    1\n}")
         );
     }
 

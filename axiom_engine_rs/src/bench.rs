@@ -82,10 +82,25 @@ fn keyword_binding(line: &str, kw: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// `line` with `/* … */` spans and any trailing `//` comment removed.
+fn strip_comments(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(open) = rest.find("/*") {
+        out.push_str(&rest[..open]);
+        rest = rest[open + 2..]
+            .split_once("*/")
+            .map_or("", |(_, tail)| tail);
+    }
+    out.push_str(rest);
+    out.split("//").next().unwrap_or_default().to_string()
+}
+
 /// True when the leading declaration of `declaration` (the first line of an
 /// expanded block) binds `symbol` itself. A keyword later on the line, in the
 /// body or a comment, does not count.
 fn declares(declaration: &str, symbol: &str) -> bool {
+    let declaration = &strip_comments(declaration);
     let leading = DECL_KEYWORDS
         .iter()
         .filter_map(|kw| {
@@ -416,6 +431,11 @@ struct RealStruct { … }";
         assert!(declares("pub fn target<T>() {}", "target"));
         assert!(declares("export class target { fn other() {} }", "target"));
         assert!(!declares("export class other { fn target() {} }", "target"));
+        assert!(declares(
+            "export /* class Fake */ function target() {",
+            "target"
+        ));
+        assert!(!declares("// fn target\nfn other() {}", "target"));
         let src = format!("{caller}\nfn target<T>() {{}}");
         let digest = "fn target<T>() { … }";
         let failures = unrecovered_in_file(&src, digest, Path::new("lib.rs"));
