@@ -1025,20 +1025,10 @@ pub fn skeletonize_ranked(text: &str, language: &str, token_budget: Option<usize
     // Cap imports at 25% of budget so declarations (the ranked content)
     // always get room. Without a budget, emit all imports.
     let import_budget = token_budget.map(|b| b / 4);
-    let mut import_used = 0usize;
     for imp in &imports {
-        let t = approx_tokens(imp);
-        if let Some(ibudget) = import_budget {
-            // Skip oversized imports even if first: don't let one long
-            // `use` line consume the budget needed for ranked declarations.
-            if import_used + t > ibudget {
-                elided += 1;
-                continue;
-            }
-            import_used += t;
-        }
-        if let Some(budget) = token_budget {
-            if used + t > budget && !out.is_empty() {
+        if let Some(limit) = import_budget {
+            let t = approx_tokens(imp);
+            if used + t > limit {
                 elided += 1;
                 continue;
             }
