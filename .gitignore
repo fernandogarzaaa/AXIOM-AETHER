@@ -19,6 +19,7 @@ logs/*.json
 
 # Persistent vibe memory + its backups (runtime artifacts; reset via scripts/axiom-wipe.sh)
 axiom_master_vibe.bin
+axiom_master_vibe*.bin.lock
 .vibe_backups/
 
 # Deployed release tag recorded by scripts/update_axiom.ps1 (runtime state)
@@ -34,6 +35,7 @@ tmp_*.txt
 bench/cvm/pss-eval-logs-*/
 C*WINDOWSTEMP*
 bin/
+!**/src/bin/
 *.egg-info/
 
 # Loopback proxy state written by scripts/start_axiom_for_cli.sh (pid + log)
