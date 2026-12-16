@@ -416,6 +416,28 @@ async fn digest_only_touches_the_newest_turn_when_cache_control_present() {
     let _ = fs::remove_dir_all(&cvm_dir);
 }
 
+/// The text of the paged `tool_result` block in a forwarded request, whether
+/// its content is a string or an array of text parts.
+fn forwarded_tool_result_text(request: &Value) -> String {
+    let block = request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .find(|b| b["type"] == "tool_result")
+        .unwrap_or_else(|| panic!("no tool_result forwarded: {request}"));
+    match &block["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("unexpected tool_result content: {other}"),
+    }
+}
+
 /// A page admitted on one turn is replayed by `reapply_stubs` when the client
 /// resends the original text later in the session. Both must forward the same
 /// bytes or the cached prefix breaks. The generic TypeScript helper below is
@@ -453,10 +475,7 @@ async fn admitted_page_replays_to_the_same_bytes() {
     );
     let admitted = {
         let captured = capture.requests.lock().unwrap();
-        captured[0]["messages"][1]["content"][0]["content"]
-            .as_str()
-            .expect("admitted block is a string")
-            .to_string()
+        forwarded_tool_result_text(&captured[0])
     };
     assert!(admitted.contains("AXIOM-PAGE-END"), "{admitted}");
 
@@ -467,7 +486,10 @@ async fn admitted_page_replays_to_the_same_bytes() {
         session_id,
         false,
     );
-    assert_eq!(replayed[0]["content"][0]["content"], json!(admitted));
+    let replayed = replayed[0]["content"][0]["content"]
+        .as_str()
+        .expect("replayed block is a string");
+    assert_eq!(replayed, admitted);
 
     let _ = fs::remove_dir_all(&cvm_dir);
 }
