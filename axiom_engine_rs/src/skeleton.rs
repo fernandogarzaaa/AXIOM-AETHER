@@ -619,19 +619,29 @@ fn capture_block(lines: &[&str], start: usize) -> String {
 /// no declaration of that symbol is found. This is the retrieval half of the
 /// skeleton round-trip: the digest drops bodies, and the proxy can expand any one
 /// back on demand from the stored source.
+///
+/// A keyword declaration of `name` wins over an earlier signature-like line
+/// that only mentions it (a caller of `id$` must not answer for `id` or `id$`).
 pub fn expand_symbol(source: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
+    find_declaration(&lines, name, |line| {
+        is_decl(line.trim_start()) && extract_decl_name(line).as_deref() == Some(name)
+    })
+    .or_else(|| find_declaration(&lines, name, |line| contains_symbol(line, name)))
+}
+
+fn find_declaration(lines: &[&str], name: &str, matches: impl Fn(&str) -> bool) -> Option<String> {
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
-        if (is_decl(t) || looks_like_signature(t)) && contains_symbol(line, name) {
-            return Some(capture_block(&lines, i));
+        if (is_decl(t) || looks_like_signature(t)) && matches(line) {
+            return Some(capture_block(lines, i));
         }
         // Module-level constants (e.g. `RISK_ORDER = {...}`): the digest
         // shows only `RISK_ORDER = …`, so expansion must return the full
         // assignment including a multi-line value.
         if let Some(const_name) = is_module_constant(line, t) {
             if const_name == name {
-                return Some(capture_constant_block(&lines, i));
+                return Some(capture_constant_block(lines, i));
             }
         }
     }
@@ -733,15 +743,15 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
     rank
 }
 
-fn is_binding_char(c: char) -> bool {
+pub(crate) fn is_binding_char(c: char) -> bool {
     unicode_ident::is_xid_continue(c) || c == '$'
 }
 
 /// Edge i -> j when symbol i's body mentions symbol j's name as a whole
 /// identifier (heuristic reference extraction; v1, no type resolution).
-fn build_reference_graph(symbols: &[RankedSymbol], rust: bool) -> Vec<Vec<usize>> {
+fn build_reference_graph(symbols: &[RankedSymbol], ascii: bool) -> Vec<Vec<usize>> {
     let is_ident = |c: char| {
-        if rust {
+        if ascii {
             is_ascii_ident_char(c)
         } else {
             is_binding_char(c)
@@ -923,6 +933,43 @@ fn extract_decl_name(line: &str) -> Option<String> {
     None
 }
 
+/// `extract_decl_name` as of d5d3c1a: ASCII identifiers only, no generic-aware
+/// `function`/`const` binding. Frozen rebase previews must keep these names.
+fn frozen_decl_name(line: &str) -> Option<String> {
+    let mut s = strip_decl_prefix(line.trim_start());
+    if let Some(paren) = s.find('(') {
+        let before = s[..paren].trim_end();
+        if let Some(tok) = before.split_whitespace().last() {
+            let name = tok.trim_matches(|c| !is_ascii_ident_char(c));
+            if !name.is_empty() && !is_decl_keyword(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("impl<") {
+        if let Some(gt) = rest.find('>') {
+            s = rest[gt + 1..].trim_start();
+        }
+    }
+    for kw in DECL_KEYWORDS {
+        if let Some(rest) = s.strip_prefix(kw) {
+            let mut toks = rest.split_whitespace();
+            let mut tok = toks.next()?;
+            if tok.starts_with('<') {
+                while !tok.contains('>') {
+                    tok = toks.next()?;
+                }
+                tok = toks.next()?;
+            }
+            let name = tok.trim_matches(|c| !is_ascii_ident_char(c));
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// True if `name` is itself a declaration keyword (so `const f: fn()` yields
 /// `f`, not `fn`).
 fn is_decl_keyword(name: &str) -> bool {
@@ -933,7 +980,7 @@ fn is_decl_keyword(name: &str) -> bool {
 
 /// Extract (imports, declarations) with the language-agnostic line heuristic
 /// used by `build_digest`'s non-Rust path. Bodies come from `capture_block`.
-fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
+fn extract_symbols_generic(heavy: &str, frozen: bool) -> (Vec<String>, Vec<RankedSymbol>) {
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
     let lines: Vec<&str> = heavy.lines().collect();
@@ -958,7 +1005,12 @@ fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
             if !seen.insert(signature.clone()) {
                 continue;
             }
-            let name = extract_decl_name(line).unwrap_or_default();
+            let name = if frozen {
+                frozen_decl_name(line)
+            } else {
+                extract_decl_name(line)
+            };
+            let name = name.unwrap_or_default();
             let body = capture_block(&lines, i);
             symbols.push(RankedSymbol {
                 name,
@@ -996,17 +1048,32 @@ fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
 /// Imports always lead (deduped, source order); declarations follow sorted by
 /// score descending. At least one line is emitted whenever there is content.
 ///
-/// This is additive: `build_digest` and `expand_symbol` are untouched.
+/// This is additive: `build_digest` is untouched.
 pub fn skeletonize_ranked(text: &str, language: &str, token_budget: Option<usize>) -> String {
+    rank_skeleton(text, language, token_budget, false)
+}
+
+/// `skeletonize_ranked` with the d5d3c1a ranking rules: ASCII identifier
+/// boundaries and `frozen_decl_name`. Rebase previews are regenerated on every
+/// replay and must match the bytes already forwarded, across versions.
+pub(crate) fn skeletonize_ranked_frozen(
+    text: &str,
+    language: &str,
+    token_budget: Option<usize>,
+) -> String {
+    rank_skeleton(text, language, token_budget, true)
+}
+
+fn rank_skeleton(text: &str, language: &str, token_budget: Option<usize>, frozen: bool) -> String {
     let rust = language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs");
     let (imports, mut symbols) = if rust {
         extract_symbols_rust(text)
     } else {
-        extract_symbols_generic(text)
+        extract_symbols_generic(text, frozen)
     };
 
     if !symbols.is_empty() {
-        let adj = build_reference_graph(&symbols, rust);
+        let adj = build_reference_graph(&symbols, rust || frozen);
         let scores = pagerank(&adj, 0.85, 20);
         for (sym, sc) in symbols.iter_mut().zip(scores.iter()) {
             sym.score = *sc;
@@ -1629,6 +1696,21 @@ mod tests {
     }
 
     #[test]
+    fn expand_symbol_prefers_the_declaration_over_an_earlier_call() {
+        let src = "fn load() {\n    verify(x).map_err(|e| {\n        e\n    });\n}\n\
+                   fn verify(x: u8) -> u8 {\n    x\n}\n";
+        assert_eq!(
+            expand_symbol(src, "verify").as_deref(),
+            Some("fn verify(x: u8) -> u8 {\n    x\n}")
+        );
+        let mention_only = "fn load() {\n    verify(x).map_err(|e| {\n        e\n    });\n}\n";
+        assert_eq!(
+            expand_symbol(mention_only, "verify").as_deref(),
+            Some("    verify(x).map_err(|e| {\n        e\n    });")
+        );
+    }
+
+    #[test]
     fn expand_symbol_returns_full_constant_value() {
         let txt = "RISK_ORDER = {\n    \"low\": 1,\n    \"high\": 3,\n}\ndef helper():\n    pass\n";
         let expanded = expand_symbol(txt, "RISK_ORDER").expect("must expand");
@@ -2005,6 +2087,87 @@ impl Point {
                 format!("def caller():\n    return {name}(42)\ndef cafe(n):\n    return 0\ndef {name}(n):\n    return n\n");
             let out = skeletonize_ranked(&src, "python", Some(5));
             assert!(out.starts_with(&format!("def {name}(")), "{out}");
+        }
+    }
+
+    #[test]
+    fn frozen_decl_name_keeps_the_d5d3c1a_names() {
+        for (line, expected) in [
+            ("function identity<T>(x: T) {", Some("identity<T")),
+            ("function $id(x) {", Some("id")),
+            ("const f: fn() = g;", Some("f")),
+            ("struct <T, U> Pair {", Some("Pair")),
+            ("impl<A> class X {", Some("X")),
+            ("impl<T> Point {", None),
+            ("class Foo:", Some("Foo")),
+        ] {
+            assert_eq!(frozen_decl_name(line).as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn frozen_ranking_reproduces_the_d5d3c1a_bytes() {
+        // Golden output of `skeletonize_ranked` at d5d3c1a, with a 5-token
+        // budget and unbounded. Rebase previews replay through
+        // `skeletonize_ranked_frozen` and must never drift.
+        for (src, language, tight, full) in [
+            (
+                "function caller() { return $id(42); }\nfunction id() { return 0; }\nfunction $id(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction $id(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return id$(42); }\nfunction id() { return 0; }\nfunction id$(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction id$(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return πid(42); }\nfunction id() { return 0; }\nfunction πid(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction πid(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return idπ(42); }\nfunction id() { return 0; }\nfunction idπ(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction idπ(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return id\u{301}(42); }\nfunction id() { return 0; }\nfunction id\u{301}(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction id\u{301}(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return café(42); }\nfunction id() { return 0; }\nfunction café(x) { return x; }",
+                "ts",
+                "function café(x) { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function café(x) { … }\nfunction caller() { … }\nfunction id() { … }",
+            ),
+            (
+                "function caller() { return identity(1); }\nfunction identity<T>(x: T) { return x; }",
+                "ts",
+                "function caller() { … }\n// … 1 lower-ranked lines elided by token budget …",
+                "function caller() { … }\nfunction identity<T>(x: T) { … }",
+            ),
+            (
+                "impl<T> Point {\n}\nclass Point { x() { return Point; } }\nfunction use_point() { return Point; }",
+                "",
+                "impl<T> Point { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "impl<T> Point { … }\nclass Point { … }\nfunction use_point() { … }",
+            ),
+            (
+                "def caller():\n    return café(42)\ndef cafe(n):\n    return 0\ndef café(n):\n    return n\n",
+                "python",
+                "def café(n):\n// … 2 lower-ranked lines elided by token budget …",
+                "def café(n):\ndef caller():\ndef cafe(n):",
+            ),
+        ] {
+            assert_eq!(skeletonize_ranked_frozen(src, language, Some(5)), tight, "{src}");
+            assert_eq!(skeletonize_ranked_frozen(src, language, None), full, "{src}");
         }
     }
 

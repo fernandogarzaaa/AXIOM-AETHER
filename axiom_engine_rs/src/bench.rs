@@ -23,7 +23,7 @@ use candle_core::Result;
 
 use crate::inference::InferencePipeline;
 use crate::prime::collect_source_files;
-use crate::skeleton::{build_digest, expand_symbol};
+use crate::skeleton::{build_digest, expand_symbol, is_binding_char};
 
 const DEFAULT_MAX_FILES: usize = 2000;
 
@@ -64,31 +64,30 @@ fn symbol_from_signature(line: &str) -> Option<String> {
     if COMMENT_PREFIXES.iter().any(|p| t.starts_with(p)) {
         return None;
     }
-    for kw in DECL_KEYWORDS {
-        if let Some(rest) = t.split_once(kw).map(|(_, r)| r) {
-            // Only treat it as this keyword if `kw` starts at a word boundary
-            // (the prefix is empty or ends in a non-identifier char).
-            let prefix = &t[..t.len() - rest.len() - kw.len()];
-            if !prefix.is_empty()
-                && prefix
-                    .chars()
-                    .last()
-                    .map(|c| c.is_alphanumeric() || c == '_')
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            let name: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() {
-                return Some(name);
-            }
-        }
+    DECL_KEYWORDS.iter().find_map(|kw| keyword_binding(t, kw))
+}
+
+/// The identifier bound by the first `kw` in `line` that starts at a word
+/// boundary, using the ranked parser's identifier characters (`$`, Unicode).
+fn keyword_binding(line: &str, kw: &str) -> Option<String> {
+    let (prefix, rest) = line.split_once(kw)?;
+    if prefix.chars().last().is_some_and(is_binding_char) {
+        return None;
     }
-    None
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|&c| is_binding_char(c))
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// True when `declaration` (the first line of an expanded block) binds
+/// `symbol` itself, not merely mentions it.
+fn declares(declaration: &str, symbol: &str) -> bool {
+    DECL_KEYWORDS
+        .iter()
+        .any(|kw| keyword_binding(declaration, kw).as_deref() == Some(symbol))
 }
 
 /// Extract the candidate symbols from a digest, skipping comment content.
@@ -185,11 +184,16 @@ impl BenchReport {
 }
 
 /// Round-trip every signature in `digest` against `source`, returning the
-/// ones `expand_symbol` could not recover (with the file they came from).
+/// ones whose own declaration `expand_symbol` could not recover (with the
+/// file they came from). An expansion that lands on another declaration that
+/// only mentions the symbol counts as unrecovered.
 fn unrecovered_in_file(source: &str, digest: &str, file: &Path) -> Vec<UnrecoveredSymbol> {
     symbols_in_digest(digest)
         .into_iter()
-        .filter(|symbol| expand_symbol(source, symbol).is_none())
+        .filter(|symbol| {
+            let block = expand_symbol(source, symbol);
+            !block.is_some_and(|b| b.lines().next().is_some_and(|l| declares(l, symbol)))
+        })
         .map(|symbol| UnrecoveredSymbol {
             file: file.to_path_buf(),
             symbol,

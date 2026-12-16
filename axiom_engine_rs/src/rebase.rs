@@ -20,7 +20,7 @@
 use serde_json::Value;
 
 use crate::cvm_store::{build_stub, CvmStore};
-use crate::digest::{Digestor, SkeletonDigestor, DEFAULT_DIGEST_THRESHOLD_TOKENS};
+use crate::digest::{SkeletonDigestor, DEFAULT_DIGEST_THRESHOLD_TOKENS};
 
 /// Elect Anthropic's 1-hour cache TTL for a session once its observed
 /// long-inter-turn-gap count reaches `threshold`; otherwise the default
@@ -148,7 +148,7 @@ fn stub_replacement(page_id: &str, session_id: &str, text: &str) -> String {
     let orig_tokens = token_estimate(text);
     let budget = ((orig_tokens as f64) * 0.15).round() as usize;
     let stub = build_stub(page_id, session_id, orig_tokens, "tool_result", text);
-    let digest = SkeletonDigestor.digest(text, budget);
+    let digest = SkeletonDigestor.frozen_preview(text, budget);
     format!("{stub}\n{digest}\n[AXIOM-PAGE-END expand with axiom_expand(symbol=\"{page_id}\", session_id=\"{session_id}\")]")
 }
 

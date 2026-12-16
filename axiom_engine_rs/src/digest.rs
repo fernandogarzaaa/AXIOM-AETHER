@@ -41,37 +41,7 @@ const WRAPPER_MARKER: &str = "axiom-cvm-s3-digest-marker";
 
 impl Digestor for SkeletonDigestor {
     fn digest(&self, text: &str, budget_tokens: usize) -> String {
-        // JSON (MCP tool output, API responses): a structure-preserving digest
-        // -- shape, counts, every top-level scalar, a sample of items -- instead
-        // of the prose head+tail excerpt, which kept part of item 1 and the end
-        // of item N and lost everything in between. See `json_digest`.
-        if let Some(value) = crate::json_digest::parse_structured(text) {
-            let out = crate::json_digest::digest(&value, budget_tokens);
-            return truncate_to_token_budget(&out, budget_tokens);
-        }
-        // PageRank-ranked skeletonization: orders symbols by structural
-        // importance and keeps the highest-ranked ones within budget,
-        // instead of the old arbitrary word-truncation. Falls back to the
-        // legacy build_digest path if the ranked output is empty.
-        let lang = detect_code_language(text);
-        let ranked = crate::skeleton::skeletonize_ranked(text, lang, Some(budget_tokens));
-        if !ranked.trim().is_empty() {
-            // Safety net: the ranked budget uses chars/4 approximation, but
-            // this trait's contract is whitespace tokens. Truncate if needed.
-            return truncate_to_token_budget(&ranked, budget_tokens);
-        }
-        // Fallback: legacy build_digest + truncation path.
-        let max_doc_lines = (budget_tokens / 8).max(4);
-        let wrapped = crate::skeleton::build_digest(
-            text,
-            "cvm-digest",
-            0,
-            0.0,
-            WRAPPER_MARKER,
-            max_doc_lines,
-        );
-        let body = extract_wrapped_body(&wrapped).unwrap_or(wrapped);
-        truncate_to_token_budget(&body, budget_tokens)
+        skeleton_digest(text, budget_tokens, crate::skeleton::skeletonize_ranked)
     }
 
     fn name(&self) -> &'static str {
@@ -79,7 +49,47 @@ impl Digestor for SkeletonDigestor {
     }
 }
 
+type Ranker = fn(&str, &str, Option<usize>) -> String;
+
+fn skeleton_digest(text: &str, budget_tokens: usize, rank: Ranker) -> String {
+    // JSON (MCP tool output, API responses): a structure-preserving digest
+    // -- shape, counts, every top-level scalar, a sample of items -- instead
+    // of the prose head+tail excerpt, which kept part of item 1 and the end
+    // of item N and lost everything in between. See `json_digest`.
+    if let Some(value) = crate::json_digest::parse_structured(text) {
+        let out = crate::json_digest::digest(&value, budget_tokens);
+        return truncate_to_token_budget(&out, budget_tokens);
+    }
+    // PageRank-ranked skeletonization: orders symbols by structural
+    // importance and keeps the highest-ranked ones within budget,
+    // instead of the old arbitrary word-truncation. Falls back to the
+    // legacy build_digest path if the ranked output is empty.
+    let lang = detect_code_language(text);
+    let ranked = rank(text, lang, Some(budget_tokens));
+    if !ranked.trim().is_empty() {
+        // Safety net: the ranked budget uses chars/4 approximation, but
+        // this trait's contract is whitespace tokens. Truncate if needed.
+        return truncate_to_token_budget(&ranked, budget_tokens);
+    }
+    // Fallback: legacy build_digest + truncation path.
+    let max_doc_lines = (budget_tokens / 8).max(4);
+    let wrapped =
+        crate::skeleton::build_digest(text, "cvm-digest", 0, 0.0, WRAPPER_MARKER, max_doc_lines);
+    let body = extract_wrapped_body(&wrapped).unwrap_or(wrapped);
+    truncate_to_token_budget(&body, budget_tokens)
+}
+
 impl SkeletonDigestor {
+    /// Digest for a rebase preview. It keeps the d5d3c1a ranking so replaying a
+    /// stored page reproduces the bytes an earlier version forwarded.
+    pub fn frozen_preview(&self, text: &str, budget_tokens: usize) -> String {
+        skeleton_digest(
+            text,
+            budget_tokens,
+            crate::skeleton::skeletonize_ranked_frozen,
+        )
+    }
+
     /// Surprise-weighted digest: before compressing the chunk, feed its TTT
     /// update norm into `triage`, score it against the session's running
     /// distribution, and select the compression level adaptively.
