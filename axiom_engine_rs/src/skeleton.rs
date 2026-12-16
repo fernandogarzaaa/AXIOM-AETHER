@@ -1880,6 +1880,23 @@ impl Point {
     }
 
     #[test]
+    fn ranked_keeps_referenced_typescript_bindings_before_callers() {
+        for (name, declaration) in [
+            ("identity", "function identity<T>(x: T) { return x; }"),
+            (
+                "select",
+                "export async function select<T extends Base>(x: T) { return x; }",
+            ),
+            ("answer", "const answer = compute();"),
+            ("format", "export const format = (x: number) => String(x);"),
+        ] {
+            let src = format!("function caller() {{ return {name}; }}\n{declaration}");
+            let out = skeletonize_ranked(&src, "ts", Some(5));
+            assert!(out.lines().next().unwrap().contains(name), "{out}");
+        }
+    }
+
+    #[test]
     fn ranked_prose_falls_back_to_excerpt() {
         let para = "The quarterly report shows revenue grew. ".repeat(80);
         let out = skeletonize_ranked(&para, "english", None);
