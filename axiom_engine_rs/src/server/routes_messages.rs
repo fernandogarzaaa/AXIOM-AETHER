@@ -2010,6 +2010,9 @@ async fn apply_digest_admission(
         let orig_tokens = crate::digest::admission_token_estimate(&text);
         let budget = ((orig_tokens as f64) * 0.15).round() as usize;
 
+        // Same renderer as `rebase::stub_replacement`: a later turn that resends
+        // this text replays the page through `reapply_stubs`, which must
+        // reproduce these bytes exactly to keep the cached prefix.
         let digest_text = if digest_mode == "haiku" {
             match forwarder {
                 Some(fwd) => {
@@ -2019,14 +2022,14 @@ async fn apply_digest_admission(
                             eprintln!(
                                 "[axiom-cvm] haiku digest failed ({e}); falling back to skeleton"
                             );
-                            crate::digest::SkeletonDigestor.digest(&text, budget)
+                            crate::digest::SkeletonDigestor.frozen_preview(&text, budget)
                         }
                     }
                 }
-                None => crate::digest::SkeletonDigestor.digest(&text, budget),
+                None => crate::digest::SkeletonDigestor.frozen_preview(&text, budget),
             }
         } else {
-            crate::digest::SkeletonDigestor.digest(&text, budget)
+            crate::digest::SkeletonDigestor.frozen_preview(&text, budget)
         };
 
         // The L2 write (JSONL append, or a rewrite after an eviction) is

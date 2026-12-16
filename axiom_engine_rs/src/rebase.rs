@@ -20,7 +20,7 @@
 use serde_json::Value;
 
 use crate::cvm_store::{build_stub, CvmStore};
-use crate::digest::{Digestor, SkeletonDigestor, DEFAULT_DIGEST_THRESHOLD_TOKENS};
+use crate::digest::{SkeletonDigestor, DEFAULT_DIGEST_THRESHOLD_TOKENS};
 
 /// Elect Anthropic's 1-hour cache TTL for a session once its observed
 /// long-inter-turn-gap count reaches `threshold`; otherwise the default
@@ -148,7 +148,7 @@ fn stub_replacement(page_id: &str, session_id: &str, text: &str) -> String {
     let orig_tokens = token_estimate(text);
     let budget = ((orig_tokens as f64) * 0.15).round() as usize;
     let stub = build_stub(page_id, session_id, orig_tokens, "tool_result", text);
-    let digest = SkeletonDigestor.digest(text, budget);
+    let digest = SkeletonDigestor.frozen_preview(text, budget);
     format!("{stub}\n{digest}\n[AXIOM-PAGE-END expand with axiom_expand(symbol=\"{page_id}\", session_id=\"{session_id}\")]")
 }
 
@@ -462,6 +462,32 @@ mod tests {
         let out = rebase_transcript(&messages, &store, "s1");
         assert_eq!(out, messages, "a lone newest turn is never rebased");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_and_replay_keep_the_original_generic_preview_across_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "function caller() {{ return identity(1); }}\n\
+             function identity<T>(x: T) {{ return x; }}\n// {}",
+            "padding ".repeat(DEFAULT_DIGEST_THRESHOLD_TOKENS)
+        );
+        let messages = vec![
+            json!({"content":[{"type":"tool_result","content":text}]}),
+            json!({"content":"new turn"}),
+        ];
+        let store = CvmStore::open(dir.path()).unwrap();
+        let rebased = rebase_transcript(&messages, &store, "s1");
+        let preview = rebased[0]["content"][0]["content"].as_str().unwrap();
+        assert!(
+            preview.contains(
+                "\nfunction caller() { … }\nfunction identity<T>(x: T) { … }\n[AXIOM-PAGE-END "
+            ),
+            "{preview}"
+        );
+        drop(store);
+        let reopened = CvmStore::open(dir.path()).unwrap();
+        assert_eq!(reapply_stubs(&messages, &reopened, "s1", false), rebased);
     }
 
     #[test]

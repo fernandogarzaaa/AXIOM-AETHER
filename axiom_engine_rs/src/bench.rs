@@ -23,7 +23,7 @@ use candle_core::Result;
 
 use crate::inference::InferencePipeline;
 use crate::prime::collect_source_files;
-use crate::skeleton::{build_digest, expand_symbol};
+use crate::skeleton::{build_digest, expand_symbol, is_binding_char};
 
 const DEFAULT_MAX_FILES: usize = 2000;
 
@@ -64,31 +64,56 @@ fn symbol_from_signature(line: &str) -> Option<String> {
     if COMMENT_PREFIXES.iter().any(|p| t.starts_with(p)) {
         return None;
     }
-    for kw in DECL_KEYWORDS {
-        if let Some(rest) = t.split_once(kw).map(|(_, r)| r) {
-            // Only treat it as this keyword if `kw` starts at a word boundary
-            // (the prefix is empty or ends in a non-identifier char).
-            let prefix = &t[..t.len() - rest.len() - kw.len()];
-            if !prefix.is_empty()
-                && prefix
+    DECL_KEYWORDS.iter().find_map(|kw| keyword_binding(t, kw))
+}
+
+/// The identifier bound by the first `kw` in `line` that starts at a word
+/// boundary, using the ranked parser's identifier characters (`$`, Unicode).
+fn keyword_binding(line: &str, kw: &str) -> Option<String> {
+    let (prefix, rest) = line.split_once(kw)?;
+    if prefix.chars().last().is_some_and(is_binding_char) {
+        return None;
+    }
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|&c| is_binding_char(c))
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// `line` with `/* … */` spans and any trailing `//` comment removed.
+fn strip_comments(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(open) = rest.find("/*") {
+        out.push_str(&rest[..open]);
+        rest = rest[open + 2..]
+            .split_once("*/")
+            .map_or("", |(_, tail)| tail);
+    }
+    out.push_str(rest);
+    out.split("//").next().unwrap_or_default().to_string()
+}
+
+/// True when the leading declaration of `declaration` (the first line of an
+/// expanded block) binds `symbol` itself. A keyword later on the line, in the
+/// body or a comment, does not count.
+fn declares(declaration: &str, symbol: &str) -> bool {
+    let declaration = &strip_comments(declaration);
+    let leading = DECL_KEYWORDS
+        .iter()
+        .filter_map(|kw| {
+            let at = declaration.match_indices(kw).find(|(i, _)| {
+                !declaration[..*i]
                     .chars()
                     .last()
-                    .map(|c| c.is_alphanumeric() || c == '_')
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            let name: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() {
-                return Some(name);
-            }
-        }
-    }
-    None
+                    .is_some_and(is_binding_char)
+            })?;
+            Some((at.0, *kw))
+        })
+        .min_by_key(|(i, _)| *i);
+    leading.is_some_and(|(i, kw)| keyword_binding(&declaration[i..], kw).as_deref() == Some(symbol))
 }
 
 /// Extract the candidate symbols from a digest, skipping comment content.
@@ -185,11 +210,16 @@ impl BenchReport {
 }
 
 /// Round-trip every signature in `digest` against `source`, returning the
-/// ones `expand_symbol` could not recover (with the file they came from).
+/// ones whose own declaration `expand_symbol` could not recover (with the
+/// file they came from). An expansion that lands on another declaration that
+/// only mentions the symbol counts as unrecovered.
 fn unrecovered_in_file(source: &str, digest: &str, file: &Path) -> Vec<UnrecoveredSymbol> {
     symbols_in_digest(digest)
         .into_iter()
-        .filter(|symbol| expand_symbol(source, symbol).is_none())
+        .filter(|symbol| {
+            let block = expand_symbol(source, symbol);
+            !block.is_some_and(|b| b.lines().next().is_some_and(|l| declares(l, symbol)))
+        })
         .map(|symbol| UnrecoveredSymbol {
             file: file.to_path_buf(),
             symbol,
@@ -369,6 +399,53 @@ struct RealStruct { … }";
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].file, PathBuf::from("src/lib.rs"));
         assert_eq!(failures[0].symbol, "ghost_fn");
+    }
+
+    #[test]
+    fn ranked_signatures_must_expand_to_the_named_declaration() {
+        let file = Path::new("sample.ts");
+        for name in ["id$", "$id", "id\u{301}", "πid", "idπ"] {
+            let caller = format!("function caller() {{ return {name}(); }}");
+            let decoy = "function id() { return 0; }";
+            let target = format!("function {name}() {{ return 1; }}");
+            for declarations in [format!("{decoy}\n{target}"), format!("{target}\n{decoy}")] {
+                let src = format!("{caller}\n{declarations}");
+                let digest = crate::skeleton::skeletonize_ranked(&src, "ts", Some(5));
+                assert_eq!(symbols_in_digest(&digest), [name]);
+                assert_eq!(expand_symbol(&src, name).as_deref(), Some(target.as_str()));
+                assert_eq!(expand_symbol(&src, "id").as_deref(), Some(decoy));
+                assert!(unrecovered_in_file(&src, &digest, file).is_empty());
+                let missing = format!("{caller}\n{decoy}");
+                let failures = unrecovered_in_file(&missing, &digest, file);
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].symbol, name);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_leading_declaration_counts_as_recovered() {
+        let caller = "fn caller() { target::<u8>(); /* struct target */ }";
+        assert!(!declares(caller, "target"));
+        assert!(declares(caller, "caller"));
+        assert!(declares("pub fn target<T>() {}", "target"));
+        assert!(declares("export class target { fn other() {} }", "target"));
+        assert!(!declares("export class other { fn target() {} }", "target"));
+        assert!(declares(
+            "export /* class Fake */ function target() {",
+            "target"
+        ));
+        assert!(!declares("// fn target() {}", "target"));
+        let digest = "fn target<T>() { … }";
+        // Only a caller mentions `target`: expansion lands on the caller's
+        // line, which does not declare it, so it is unrecovered.
+        let failures = unrecovered_in_file(caller, digest, Path::new("lib.rs"));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].symbol, "target");
+        // With the generic declaration present it round-trips.
+        let src = format!("{caller}\nfn target<T>() {{}}");
+        let failures = unrecovered_in_file(&src, digest, Path::new("lib.rs"));
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]
