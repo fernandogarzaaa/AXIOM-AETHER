@@ -562,7 +562,11 @@ fn contains_symbol(line: &str, name: &str) -> bool {
 }
 
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    is_ascii_ident_char(char::from(b))
+}
+
+fn is_ascii_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// Capture a declaration's full block starting at `start`. Brace-delimited blocks
@@ -729,18 +733,29 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
     rank
 }
 
+fn is_binding_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
 /// Edge i -> j when symbol i's body mentions symbol j's name as a whole
 /// identifier (heuristic reference extraction; v1, no type resolution).
-fn build_reference_graph(symbols: &[RankedSymbol]) -> Vec<Vec<usize>> {
-    let mut names = HashMap::<&[u8], (Vec<usize>, Option<usize>)>::with_capacity(symbols.len());
+fn build_reference_graph(symbols: &[RankedSymbol], rust: bool) -> Vec<Vec<usize>> {
+    let is_ident = |c: char| {
+        if rust {
+            is_ascii_ident_char(c)
+        } else {
+            is_binding_char(c)
+        }
+    };
+    let mut names = HashMap::<&str, (Vec<usize>, Option<usize>)>::with_capacity(symbols.len());
     let mut fallback = Vec::new();
     for (j, symbol) in symbols.iter().enumerate() {
         let name = symbol.name.as_str();
         if name.is_empty() {
             continue;
         }
-        if name.bytes().all(is_ident_byte) {
-            names.entry(name.as_bytes()).or_default().0.push(j);
+        if name.chars().all(is_ident) {
+            names.entry(name).or_default().0.push(j);
         } else {
             fallback.push((j, name));
         }
@@ -748,7 +763,7 @@ fn build_reference_graph(symbols: &[RankedSymbol]) -> Vec<Vec<usize>> {
 
     let mut adj = vec![Vec::new(); symbols.len()];
     for (i, symbol) in symbols.iter().enumerate() {
-        let tokens = symbol.body.as_bytes().split(|&b| !is_ident_byte(b));
+        let tokens = symbol.body.split(|c| !is_ident(c));
         for token in tokens.filter(|t| !t.is_empty()) {
             if let Some((targets, last_source)) = names.get_mut(token) {
                 if last_source.replace(i) != Some(i) {
@@ -867,11 +882,7 @@ fn extract_decl_name(line: &str) -> Option<String> {
     };
     if let Some((name, _)) = binding {
         let name = name.trim();
-        if !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-        {
+        if !name.is_empty() && name.chars().all(is_binding_char) {
             return Some(name.to_string());
         }
     }
@@ -879,7 +890,7 @@ fn extract_decl_name(line: &str) -> Option<String> {
     if let Some(paren) = s.find('(') {
         let before = s[..paren].trim_end();
         if let Some(tok) = before.split_whitespace().last() {
-            let name = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let name = tok.trim_matches(|c| !is_binding_char(c));
             if !name.is_empty() && !is_decl_keyword(name) {
                 return Some(name.to_string());
             }
@@ -903,7 +914,7 @@ fn extract_decl_name(line: &str) -> Option<String> {
                 }
                 tok = toks.next()?;
             }
-            let name = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let name = tok.trim_matches(|c| !is_binding_char(c));
             if !name.is_empty() {
                 return Some(name.to_string());
             }
@@ -987,15 +998,15 @@ fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
 ///
 /// This is additive: `build_digest` and `expand_symbol` are untouched.
 pub fn skeletonize_ranked(text: &str, language: &str, token_budget: Option<usize>) -> String {
-    let (imports, mut symbols) =
-        if language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs") {
-            extract_symbols_rust(text)
-        } else {
-            extract_symbols_generic(text)
-        };
+    let rust = language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs");
+    let (imports, mut symbols) = if rust {
+        extract_symbols_rust(text)
+    } else {
+        extract_symbols_generic(text)
+    };
 
     if !symbols.is_empty() {
-        let adj = build_reference_graph(&symbols);
+        let adj = build_reference_graph(&symbols, rust);
         let scores = pagerank(&adj, 0.85, 20);
         for (sym, sc) in symbols.iter_mut().zip(scores.iter()) {
             sym.score = *sc;
@@ -1838,7 +1849,7 @@ impl Point {
         })
         .collect();
 
-        let graph = build_reference_graph(&symbols);
+        let graph = build_reference_graph(&symbols, true);
         for (i, symbol) in symbols.iter().enumerate() {
             let expected: Vec<_> = (0..symbols.len())
                 .filter(|&j| i != j && contains_symbol(&symbol.body, &symbols[j].name))
@@ -1959,6 +1970,16 @@ impl Point {
                     "{language} {name}: {out}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ranked_preserves_unicode_at_python_name_boundaries() {
+        for name in ["café", "πsum", "π"] {
+            let src =
+                format!("def caller():\n    return {name}(42)\ndef {name}(n):\n    return n\n");
+            let out = skeletonize_ranked(&src, "python", Some(5));
+            assert!(out.starts_with(&format!("def {name}(")), "{out}");
         }
     }
 
