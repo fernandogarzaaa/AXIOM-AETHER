@@ -314,6 +314,16 @@ mod tests {
         contender.try_lock().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_link_cannot_acquire_a_different_update_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop");
+        std::os::unix::fs::symlink("loop", &path).unwrap();
+        assert!(lock_for_update(&path).is_err());
+        assert!(!path.with_added_extension("lock").exists());
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()

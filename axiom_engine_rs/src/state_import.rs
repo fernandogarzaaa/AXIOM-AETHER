@@ -239,6 +239,14 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_is_not_an_empty_destination_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("edges.jsonl");
+        fs::create_dir(&path).unwrap();
+        assert!(append_unseen_histories(&path, Vec::new()).is_err());
+    }
+
+    #[test]
     fn imported_count_includes_each_new_event_once() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("edges.jsonl");
@@ -253,7 +261,14 @@ mod tests {
                 .collect()
         };
         assert_eq!(append_unseen_histories(&path, events()).unwrap(), 3);
+        #[cfg(unix)]
+        let before = fs::metadata(&path).unwrap();
         assert_eq!(append_unseen_histories(&path, events()).unwrap(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.ino(), fs::metadata(&path).unwrap().ino());
+        }
         assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 3);
     }
 
