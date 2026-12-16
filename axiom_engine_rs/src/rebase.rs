@@ -465,6 +465,32 @@ mod tests {
     }
 
     #[test]
+    fn rebase_and_replay_keep_the_original_generic_preview_across_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "function caller() {{ return identity(1); }}\n\
+             function identity<T>(x: T) {{ return x; }}\n// {}",
+            "padding ".repeat(DEFAULT_DIGEST_THRESHOLD_TOKENS)
+        );
+        let messages = vec![
+            json!({"content":[{"type":"tool_result","content":text}]}),
+            json!({"content":"new turn"}),
+        ];
+        let store = CvmStore::open(dir.path()).unwrap();
+        let rebased = rebase_transcript(&messages, &store, "s1");
+        let preview = rebased[0]["content"][0]["content"].as_str().unwrap();
+        assert!(
+            preview.contains(
+                "\nfunction caller() { … }\nfunction identity<T>(x: T) { … }\n[AXIOM-PAGE-END "
+            ),
+            "{preview}"
+        );
+        drop(store);
+        let reopened = CvmStore::open(dir.path()).unwrap();
+        assert_eq!(reapply_stubs(&messages, &reopened, "s1", false), rebased);
+    }
+
+    #[test]
     fn reapply_stubs_reproduces_rebase_transcript_byte_for_byte() {
         // The whole point of reapply_stubs: re-sending the ORIGINAL (unstubbed)
         // transcript on a later turn must transform into the EXACT bytes the

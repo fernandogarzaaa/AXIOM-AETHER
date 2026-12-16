@@ -372,6 +372,28 @@ struct RealStruct { … }";
     }
 
     #[test]
+    fn ranked_signatures_must_expand_to_the_named_declaration() {
+        let file = Path::new("sample.ts");
+        for name in ["id$", "$id", "id\u{301}", "πid", "idπ"] {
+            let caller = format!("function caller() {{ return {name}(); }}");
+            let decoy = "function id() { return 0; }";
+            let target = format!("function {name}() {{ return 1; }}");
+            for declarations in [format!("{decoy}\n{target}"), format!("{target}\n{decoy}")] {
+                let src = format!("{caller}\n{declarations}");
+                let digest = crate::skeleton::skeletonize_ranked(&src, "ts", Some(5));
+                assert_eq!(symbols_in_digest(&digest), [name]);
+                assert_eq!(expand_symbol(&src, name).as_deref(), Some(target.as_str()));
+                assert_eq!(expand_symbol(&src, "id").as_deref(), Some(decoy));
+                assert!(unrecovered_in_file(&src, &digest, file).is_empty());
+                let missing = format!("{caller}\n{decoy}");
+                let failures = unrecovered_in_file(&missing, &digest, file);
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].symbol, name);
+            }
+        }
+    }
+
+    #[test]
     fn strict_decision_is_lossless_only() {
         let mut r = BenchReport::default();
         assert!(r.is_lossless()); // vacuously true with no signatures
