@@ -35,38 +35,22 @@ use rand::rngs::StdRng;
 const DIM: usize = 1;
 
 pub struct MeshModelSelector {
-    mesh: Mutex<KineticNeuralMesh>,
-    rng: Mutex<StdRng>,
-    /// Model name -> its NodeId, in the caller's original priority order.
     nodes: Vec<(String, NodeId)>,
-    /// Last latency (ms) recorded per model. The mesh's learned reward is
-    /// internal, so without this there is no way to check what latency a
-    /// dispatch actually fed the selector — this is the observability
-    /// hook the streaming latency test reads back.
-    last_latencies: Mutex<HashMap<String, u64>>,
+    state: Mutex<RoutingState>,
+}
+
+struct RoutingState {
+    mesh: KineticNeuralMesh,
+    rng: StdRng,
+    last_latencies: HashMap<String, u64>,
 }
 
 impl MeshModelSelector {
-    /// One node per candidate, in priority order. Earlier candidates get
-    /// a higher static bias so that, with no learned signal yet, this
-    /// selects identically to the original `select_model` (prefer the
-    /// first available candidate) — bandit learning only pulls behavior
-    /// away from that prior as real outcomes accumulate.
+    /// Use configured priority until the first outcome for a known model.
+    /// After that, the mesh combines priority with learned quality.
     pub fn new(candidates: &[String]) -> Self {
         let mut mesh = KineticNeuralMesh::new(MeshConfig {
             dim: DIM,
-            // Low on purpose: `axiom_core::gumbel_softmax` computes
-            // `logits/tau + noise` (unscaled noise — see its own module
-            // docs on why), so signal-to-noise for any logit gap scales
-            // as gap/tau. With the small `bias` gap below (0.3, chosen so
-            // one failure can overturn it quickly), tau=0.3 gave a ratio
-            // of only 1.0 — barely better than a coin flip against Gumbel
-            // noise, so even the very first, nothing-learned-yet call
-            // couldn't reliably match the naive selector's "prefer the
-            // first candidate" default. Lowering tau restores a high
-            // ratio (0.3/0.05 = 6, matching what a bigger bias gap used
-            // to give at the old tau) without needing the bias gap itself
-            // back to a size that takes many failures to overturn.
             tau: 0.05,
             bandit_gain: 1.0,
             bandit_exploration: 0.3,
@@ -74,11 +58,6 @@ impl MeshModelSelector {
         });
         let mut nodes = Vec::with_capacity(candidates.len());
         for (i, name) in candidates.iter().enumerate() {
-            // Small on purpose: this only has to establish which candidate
-            // wins when nothing has been learned yet (any positive gap
-            // does that). A large gap would need many recorded failures
-            // to overturn — see record_outcome's doc comment for why that
-            // was a real, measured problem at a bigger step size.
             let bias = (candidates.len() - i) as f32 * 0.3;
             let node =
                 WorkerNode::new(i, name.clone(), NodeKind::Llm(name.clone()), vec![1.0; DIM])
@@ -87,10 +66,12 @@ impl MeshModelSelector {
             nodes.push((name.clone(), id));
         }
         Self {
-            mesh: Mutex::new(mesh),
-            rng: Mutex::new(rand::make_rng::<StdRng>()),
             nodes,
-            last_latencies: Mutex::new(HashMap::new()),
+            state: Mutex::new(RoutingState {
+                mesh,
+                rng: rand::make_rng::<StdRng>(),
+                last_latencies: HashMap::new(),
+            }),
         }
     }
 
@@ -100,20 +81,22 @@ impl MeshModelSelector {
     /// signal `select_model` gives, so callers don't need to branch on
     /// which selector produced it.
     pub fn select(&self, available: &[String]) -> Option<String> {
-        let eligible: Vec<NodeId> = self
+        let mut candidates = self
             .nodes
             .iter()
-            .filter(|(name, _)| available.iter().any(|a| a == name))
-            .map(|(_, id)| *id)
-            .collect();
+            .filter(|(name, _)| available.contains(name));
+        let mut state = self.state.lock().unwrap();
+        if state.last_latencies.is_empty() {
+            return candidates.next().map(|(name, _)| name.clone());
+        }
+        let eligible: Vec<NodeId> = candidates.map(|(_, id)| *id).collect();
         if eligible.is_empty() {
             return None;
         }
         let payload = Array1::<f32>::ones(DIM);
-        let mesh = self.mesh.lock().unwrap();
-        let mut rng = self.rng.lock().unwrap();
+        let RoutingState { mesh, rng, .. } = &mut *state;
         let adhesion = mesh
-            .forward_restricted(&payload, None, &eligible, &mut *rng)
+            .forward_restricted(&payload, None, &eligible, rng)
             .ok()?;
         let winner = adhesion.active.first()?;
         self.nodes
@@ -144,22 +127,25 @@ impl MeshModelSelector {
         let Some((_, id)) = self.nodes.iter().find(|(name, _)| name == model) else {
             return;
         };
-        self.last_latencies
-            .lock()
-            .unwrap()
-            .insert(model.to_string(), latency_ms);
         let reward = if success {
             200.0 / (latency_ms.max(1) as f32 + 200.0)
         } else {
             -1.0
         };
-        self.mesh.lock().unwrap().record_outcome(*id, reward);
+        let mut state = self.state.lock().unwrap();
+        state.mesh.record_outcome(*id, reward);
+        state.last_latencies.insert(model.to_string(), latency_ms);
     }
 
     /// Last latency (ms) recorded for `model`, if any. `None` means no
     /// outcome has been recorded for it yet.
     pub fn last_recorded_latency_ms(&self, model: &str) -> Option<u64> {
-        self.last_latencies.lock().unwrap().get(model).copied()
+        self.state
+            .lock()
+            .unwrap()
+            .last_latencies
+            .get(model)
+            .copied()
     }
 }
 
@@ -222,6 +208,22 @@ mod tests {
             deepseek_wins >= 40,
             "expected routing to have learned away from the failing top-priority model, got {deepseek_wins}/50"
         );
+    }
+
+    #[test]
+    fn learns_to_prefer_a_faster_healthy_alternative() {
+        use rand::SeedableRng;
+
+        let available = names(&["slow", "fast"]);
+        let selector = MeshModelSelector::new(&available);
+        selector.state.lock().unwrap().rng = StdRng::seed_from_u64(42);
+        assert_eq!(selector.select(&available).as_deref(), Some("slow"));
+        selector.record_outcome("slow", true, 5000);
+        selector.record_outcome("fast", true, 50);
+        let fast_wins = (0..50)
+            .filter(|_| selector.select(&available).as_deref() == Some("fast"))
+            .count();
+        assert!(fast_wins >= 40, "fast model won only {fast_wins}/50 draws");
     }
 
     #[test]
