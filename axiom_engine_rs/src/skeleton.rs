@@ -1955,6 +1955,18 @@ impl Point {
             Some("add".to_string())
         );
         assert_eq!(extract_decl_name("class Foo:"), Some("Foo".to_string()));
+        for (declaration, expected) in [
+            ("const int *find_item() {", "find_item"),
+            ("type Callback = fn()", "Callback"),
+            ("impl <T, U> Pair {", "Pair"),
+            ("impl<T> Point {", "Point"),
+        ] {
+            assert_eq!(
+                extract_decl_name(declaration).as_deref(),
+                Some(expected),
+                "{declaration}"
+            );
+        }
         assert_eq!(
             extract_decl_name("const std::string label() {"),
             Some("label".to_string())
