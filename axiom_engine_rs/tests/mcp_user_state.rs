@@ -374,16 +374,7 @@ fn memory_from_the_old_project_default_moves_with_the_documented_commands() {
     );
 
     // Run the documented commands, exactly as written, from the old repo.
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(documented_move_script())
-        .current_dir(&old_repo)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", &sandbox.home)
-        .status()
-        .unwrap();
-    assert!(status.success(), "the documented commands failed");
+    run_import(&old_repo, &sandbox.home);
 
     // A server started in a different project now recalls the old memory.
     let elsewhere = sandbox.project("another-repo");
@@ -402,4 +393,175 @@ fn memory_from_the_old_project_default_moves_with_the_documented_commands() {
     assert!(tasks.contains("an old task"), "task not moved: {tasks}");
     assert!(!stderr.contains("memory from an older Axiom"), "{stderr}");
     assert_eq!(tree(&elsewhere), Vec::<String>::new());
+}
+
+fn task_id(response: &str) -> String {
+    response
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "task_id").then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| panic!("expected a task ID in {response}"))
+}
+
+#[test]
+fn independent_stdio_servers_keep_acknowledged_posts_claims_and_results() {
+    use axiom_engine::task_board::{TaskBoard, TaskStatus};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Barrier};
+
+    let sandbox = Sandbox::new();
+    let tasks = sandbox.home.join(".axiom/tasks");
+    let board = TaskBoard::open(&tasks).unwrap();
+    let channel = "review/é";
+    let mut expected = HashMap::new();
+    for i in 0..80 {
+        let description = format!("seed {i}");
+        let task = board
+            .post_task(channel, &description, None, None, 0, None)
+            .unwrap();
+        expected.insert(task.task_id, description);
+    }
+    let servers: Vec<_> = (0..4)
+        .map(|n| {
+            let agent = format!("agent-{n}");
+            let mut server = Server::start(&sandbox.project(&agent), &sandbox.home, &[]);
+            server.request("tools/list", json!({}));
+            (agent, server)
+        })
+        .collect();
+    let start = Arc::new(Barrier::new(servers.len()));
+    let workers: Vec<_> = servers
+        .into_iter()
+        .map(|(agent, mut server)| {
+            let start = start.clone();
+            thread::spawn(move || {
+                let mut receipts = Vec::new();
+                start.wait();
+                for i in 0..12 {
+                    let description = format!("{agent} post {i}");
+                    let posted = server.call(
+                        "axiom_post_task",
+                        json!({ "channel": channel, "description": description }),
+                    );
+                    let claimed = server.call(
+                        "axiom_claim_task",
+                        json!({ "channel": channel, "agent_id": agent }),
+                    );
+                    let id = task_id(&claimed);
+                    if i % 2 == 0 {
+                        server.call("axiom_task_result", json!({"task_id":id, "result":agent}));
+                    }
+                    receipts.push((task_id(&posted), description, id, agent.clone(), i % 2 == 0));
+                }
+                server.shut_down();
+                receipts
+            })
+        })
+        .collect();
+
+    let mut claims = HashMap::new();
+    for worker in workers {
+        for (post, description, id, agent, done) in worker.join().unwrap() {
+            assert!(expected.insert(post, description).is_none());
+            assert!(
+                claims.insert(id, (agent, done)).is_none(),
+                "duplicate claim"
+            );
+        }
+    }
+    let reopened = TaskBoard::open(tasks).unwrap();
+    for task in reopened.list_tasks(channel, None) {
+        assert_eq!(expected.remove(&task.task_id), Some(task.description));
+        if let Some((agent, done)) = claims.remove(&task.task_id) {
+            assert_eq!(task.claimed_by.as_ref(), Some(&agent));
+            assert_eq!(
+                task.status,
+                if done {
+                    TaskStatus::Done
+                } else {
+                    TaskStatus::Claimed
+                }
+            );
+            assert_eq!(task.result, done.then_some(agent));
+        } else {
+            assert_eq!(task.status, TaskStatus::Pending);
+        }
+    }
+    assert!(
+        expected.is_empty() && claims.is_empty(),
+        "lost acknowledgements"
+    );
+}
+
+fn run_import(project: &Path, home: &Path) {
+    let bin = Path::new(env!("CARGO_BIN_EXE_axiom")).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path));
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(documented_move_script())
+        .current_dir(project)
+        .env_clear()
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("HOME", home)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the documented commands failed");
+}
+
+#[test]
+fn retry_keeps_completed_tasks_deleted_memories_and_distinct_project_scopes() {
+    use axiom_engine::memory_store::MemoryStore;
+    use axiom_engine::task_board::{TaskBoard, TaskStatus};
+    use std::fs;
+
+    let sandbox = Sandbox::new();
+    let first = sandbox.project("first");
+    let second = sandbox.project("second");
+    let a = "project:client.one";
+    let b = "project:client_one";
+    let source = TaskBoard::open(first.join("checkpoints/tasks")).unwrap();
+    let task = source
+        .post_task("review", "legacy", None, None, 0, None)
+        .unwrap();
+    for (project, scope) in [(&first, a), (&second, b)] {
+        let old = MemoryStore::open(project.join("checkpoints/memory")).unwrap();
+        let row = json!({"id":"shared", "scope":scope, "body":scope, "kind":"decision",
+                         "ts":1, "embedding":[], "drift_at_ingest":0.0});
+        fs::write(old.scope_path(scope), format!("{row}\n")).unwrap();
+        fs::write(project.join("axiom_master_vibe.bin"), scope).unwrap();
+        run_import(project, &sandbox.home);
+    }
+    let root = sandbox.home.join(".axiom");
+    let store = MemoryStore::open(root.join("memory")).unwrap();
+    for scope in [a, b] {
+        let records = store.load_scope(scope);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].body, scope);
+    }
+    store.tombstone(a, "shared").unwrap();
+    let tasks = TaskBoard::open(root.join("tasks")).unwrap();
+    tasks
+        .claim_task("review", Some("owner".into()))
+        .unwrap()
+        .unwrap();
+    assert!(tasks.task_result(&task.task_id, "done", true).unwrap());
+    let before = jsonl_in(store.root());
+    run_import(&first, &sandbox.home);
+    run_import(&second, &sandbox.home);
+    assert_eq!(jsonl_in(store.root()), before);
+    assert!(store.load_scope(a).is_empty());
+    assert_eq!(store.get("shared").unwrap().scope, b);
+    let rows = tasks.list_tasks("review", None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, TaskStatus::Done);
+    assert_eq!(rows[0].result.as_deref(), Some("done"));
+    assert!(tasks.claim_task("review", None).unwrap().is_none());
+    assert_eq!(read(&root.join("axiom_master_vibe.bin")), a);
+    assert_eq!(
+        source.list_tasks("review", None)[0].status,
+        TaskStatus::Pending
+    );
 }
