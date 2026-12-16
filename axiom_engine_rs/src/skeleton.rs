@@ -1945,6 +1945,24 @@ impl Point {
     }
 
     #[test]
+    fn ranked_keeps_dollar_and_unicode_names_distinct_from_ascii_substrings() {
+        for language in ["ts", "js", ""] {
+            for name in ["$id", "id$", "πid", "idπ"] {
+                let src = format!(
+                    "function caller() {{ return {name}(42); }}\n\
+                     function {name}(x) {{ return x; }}\n\
+                     function id() {{ return 0; }}"
+                );
+                let out = skeletonize_ranked(&src, language, Some(5));
+                assert!(
+                    out.starts_with(&format!("function {name}(")),
+                    "{language} {name}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ranked_prose_falls_back_to_excerpt() {
         let para = "The quarterly report shows revenue grew. ".repeat(80);
         let out = skeletonize_ranked(&para, "english", None);
