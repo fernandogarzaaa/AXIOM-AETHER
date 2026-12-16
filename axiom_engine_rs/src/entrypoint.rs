@@ -8,13 +8,14 @@ use crate::{
 use crate::chimera;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::model_meta::ModelMeta;
 use candle_core::{bail, Device, Result};
 #[cfg(feature = "experimental")]
 use cli::ChimeraCommand;
 use cli::{AxiomCommand, DaemonCommand, ParsedCli, SwarmCommand};
-use config::{AxiomConfig, DEFAULT_CHECKPOINT_PATH};
+use config::{AxiomConfig, StatePaths, StateScope, DEFAULT_CHECKPOINT_PATH};
 use inference::{InferencePipeline, InferenceRuntimeOptions};
 use train::AxiomTrainer;
 
@@ -22,7 +23,7 @@ use train::AxiomTrainer;
 struct CliArgs {
     mode: String,
     prompt: Option<String>,
-    checkpoint_path: String,
+    checkpoint_path: Option<String>,
     epochs: usize,
     steps_per_epoch: usize,
     batch_size: usize,
@@ -42,10 +43,13 @@ fn usage() -> &'static str {
     "Usage:\n  cargo run --release -- --mode train [--epochs N] [--steps-per-epoch N] [--batch-size N] [--seq-len N] [--checkpoint PATH] [--device cpu|cuda|metal]\n  cargo run --release -- --mode generate \"your prompt\" [--max-new-tokens N] [--checkpoint PATH] [--tokenizer PATH] [--context-api-url URL] [--context-api-key KEY] [--max-context-tokens N] [--device cpu|cuda|metal]\n  cargo run --release -- --mode server [--host HOST] [--port PORT] [--checkpoint PATH] [--device cpu|cuda|metal]\n  cargo run --release -- --lsp [--checkpoint PATH] [--tokenizer PATH] [--device cpu|cuda|metal]"
 }
 
-/// Resolve a `Device` from a string name.
-///
-/// CUDA and Metal support requires the crate to be compiled with the respective
-/// feature flag (`--features cuda` or `--features metal`).
+fn same_checkpoint(path: &Path, installed: &Path) -> bool {
+    match (path.canonicalize(), installed.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => path == installed,
+    }
+}
+
 /// Objective 1.3: production model selection, SAFETY-GATED.
 ///
 /// The proxy switches from the legacy 256-hash model to the scaled BPE model
@@ -59,33 +63,82 @@ fn usage() -> &'static str {
 /// `AXIOM_TOKENIZER` / `AXIOM_BPE_CKPT` (consumed by run_server / mcp_stdio)
 /// and returns the scaled config (vocab read from the tokenizer) plus the BPE
 /// checkpoint path.
-fn resolve_production_model(legacy: AxiomConfig, default_ckpt: &str) -> (AxiomConfig, String) {
+fn resolve_production_model(
+    cli_checkpoint: Option<&str>,
+    scope: StateScope,
+) -> Result<(AxiomConfig, String)> {
+    let legacy = || {
+        Ok((
+            AxiomConfig::runtime_small(),
+            config::resolve_kernel_checkpoint(cli_checkpoint, scope)?,
+        ))
+    };
     let flag = std::env::var("AXIOM_PRODUCTION_BPE").ok();
+    if flag.as_deref() == Some("0") {
+        return legacy();
+    }
     let env_ckpt = std::env::var("AXIOM_BPE_CKPT").ok();
     let env_tok = std::env::var("AXIOM_TOKENIZER").ok();
     // Only look at ~/.axiom when the decision can depend on it.
-    let installed = if env_ckpt.is_none() && env_tok.is_none() && flag.as_deref() != Some("0") {
+    let installed = if env_ckpt.is_none() && env_tok.is_none() {
         config::installed_production_model()
     } else {
         None
     };
+    if let Some(path) = cli_checkpoint {
+        if let Some(meta) = ModelMeta::load_checked(path).map_err(candle_core::Error::Msg)? {
+            if let Some(name) = Path::new(&meta.tokenizer).file_name() {
+                let sibling = Path::new(path).with_file_name(name);
+                let tokenizer = match env_tok {
+                    Some(t) => PathBuf::from(t),
+                    None if sibling.try_exists()? => sibling,
+                    None => installed.map(|m| m.tokenizer).unwrap_or(sibling),
+                };
+                if !tokenizer.is_file() {
+                    bail!("checkpoint {path} needs tokenizer {name:?}; set AXIOM_TOKENIZER to its path");
+                }
+                config::validate_checkpoint_install(
+                    Path::new(path),
+                    &tokenizer,
+                    Path::new(&ModelMeta::sidecar_path(path)),
+                )?;
+                env::set_var("AXIOM_TOKENIZER", tokenizer);
+                env::set_var("AXIOM_BPE_CKPT", path);
+                eprintln!(
+                    "[axiom] PRODUCTION MODEL = BPE (vocab {}, d_model {}, n_layers {}); checkpoint {path}",
+                    meta.vocab_size, meta.d_model, meta.n_layers
+                );
+            }
+            let cfg = AxiomConfig {
+                d_model: meta.d_model,
+                n_layers: meta.n_layers,
+                vocab_size: meta.vocab_size,
+                lr_inner: meta.lr_inner,
+                norm_eps: meta.norm_eps,
+            };
+            return Ok((cfg, path.to_owned()));
+        }
+    }
     let (ckpt, bpe, auto) = match config::select_production_model(
         flag.as_deref(),
         (env_ckpt.as_deref(), env_tok.as_deref()),
         installed.as_ref(),
     ) {
-        config::ProductionSelection::Legacy => return (legacy, default_ckpt.to_string()),
-        config::ProductionSelection::Production(c, t, auto) => (
-            c.to_string_lossy().into_owned(),
-            t.to_string_lossy().into_owned(),
-            auto,
-        ),
+        config::ProductionSelection::Legacy => return legacy(),
+        config::ProductionSelection::Production(c, t, auto) => {
+            let ckpt = match cli_checkpoint {
+                Some(path) if auto && !same_checkpoint(Path::new(path), &c) => return legacy(),
+                Some(path) => path.to_owned(),
+                None => c.to_string_lossy().into_owned(),
+            };
+            (ckpt, t.to_string_lossy().into_owned(), auto)
+        }
     };
-    if !std::path::Path::new(&bpe).exists() {
+    if !Path::new(&bpe).exists() {
         eprintln!(
             "[axiom] AXIOM_PRODUCTION_BPE=1 but tokenizer '{bpe}' missing — staying on legacy model"
         );
-        return (legacy, default_ckpt.to_string());
+        return legacy();
     }
     if auto {
         eprintln!(
@@ -100,15 +153,14 @@ fn resolve_production_model(legacy: AxiomConfig, default_ckpt: &str) -> (AxiomCo
             std::env::set_var("AXIOM_BPE_CKPT", &ckpt);
             // Prefer dims from the checkpoint sidecar so any baked size loads;
             // fall back to the original 256/4 when no sidecar is present.
-            let (d_model, n_layers, lr_inner, norm_eps) =
-                match crate::model_meta::ModelMeta::load_checked(&ckpt) {
-                    Ok(Some(m)) => (m.d_model, m.n_layers, m.lr_inner, m.norm_eps),
-                    Ok(None) => (256, 4, 1e-3, 1e-6),
-                    Err(e) => {
-                        eprintln!("[axiom] {e} — staying on legacy model");
-                        return (legacy, default_ckpt.to_string());
-                    }
-                };
+            let (d_model, n_layers, lr_inner, norm_eps) = match ModelMeta::load_checked(&ckpt) {
+                Ok(Some(m)) => (m.d_model, m.n_layers, m.lr_inner, m.norm_eps),
+                Ok(None) => (256, 4, 1e-3, 1e-6),
+                Err(e) => {
+                    eprintln!("[axiom] {e} — staying on legacy model");
+                    return legacy();
+                }
+            };
             eprintln!(
                 "[axiom] PRODUCTION MODEL = BPE (vocab {vocab}, d_model {d_model}, n_layers {n_layers}); checkpoint {ckpt}"
             );
@@ -119,11 +171,11 @@ fn resolve_production_model(legacy: AxiomConfig, default_ckpt: &str) -> (AxiomCo
                 lr_inner,
                 norm_eps,
             };
-            (cfg, ckpt)
+            Ok((cfg, ckpt))
         }
         Err(e) => {
             eprintln!("[axiom] failed to load tokenizer '{bpe}' ({e}) — staying on legacy model");
-            (legacy, default_ckpt.to_string())
+            legacy()
         }
     }
 }
@@ -187,7 +239,7 @@ fn parse_cli() -> Result<CliArgs> {
     }
 
     let mut mode = String::from("generate");
-    let mut checkpoint_path = DEFAULT_CHECKPOINT_PATH.to_string();
+    let mut checkpoint_path = None;
     let mut epochs: usize = 1;
     let mut steps_per_epoch: usize = 100;
     let mut batch_size: usize = 8;
@@ -274,7 +326,7 @@ fn parse_cli() -> Result<CliArgs> {
                 if i >= argv.len() {
                     bail!("missing value for --checkpoint");
                 }
-                checkpoint_path = argv[i].clone();
+                checkpoint_path = Some(argv[i].clone());
             }
             "--tokenizer" => {
                 i += 1;
@@ -398,19 +450,18 @@ async fn run_main() -> Result<()> {
 
     // Keep local defaults small enough for CPU experimentation.
     let config = AxiomConfig::runtime_small();
+    let checkpoint = args.checkpoint_path.as_deref();
 
     match args.mode.as_str() {
         "train" => {
-            let mut trainer = if args.checkpoint_path == DEFAULT_CHECKPOINT_PATH
-                && args.batch_size == 8
-                && args.seq_len == 32
+            let mut trainer = if checkpoint.is_none() && args.batch_size == 8 && args.seq_len == 32
             {
                 AxiomTrainer::new(config, device)?
             } else {
                 AxiomTrainer::with_settings(
                     config,
                     device,
-                    args.checkpoint_path,
+                    checkpoint.unwrap_or(DEFAULT_CHECKPOINT_PATH),
                     args.batch_size,
                     args.seq_len,
                 )?
@@ -430,14 +481,14 @@ async fn run_main() -> Result<()> {
             let pipeline = InferencePipeline::with_checkpoint_and_options(
                 config,
                 device,
-                args.checkpoint_path,
+                config::resolve_kernel_checkpoint(checkpoint, StateScope::WorkingDir)?,
                 runtime,
             )?;
             let output = pipeline.generate(&prompt, args.max_new_tokens)?;
             println!("{output}");
         }
         "server" => {
-            let (cfg, ckpt) = resolve_production_model(config.clone(), &args.checkpoint_path);
+            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::WorkingDir)?;
             server::run_server(&args.host, args.port, cfg, &ckpt, device)
                 .await
                 .map_err(|e| candle_core::Error::Msg(format!("server startup failed: {e}")))?;
@@ -446,13 +497,13 @@ async fn run_main() -> Result<()> {
             // Native MCP server over JSON-RPC 2.0 stdio. Runs as a dedicated
             // process (separate from the HTTP proxy) so stdout stays a pure
             // protocol channel; all diagnostics go to stderr.
-            let (cfg, ckpt) = resolve_production_model(config.clone(), &args.checkpoint_path);
+            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::User)?;
             mcp_stdio::run_stdio_server(cfg, device, ckpt)
                 .await
                 .map_err(|e| candle_core::Error::Msg(format!("mcp server failed: {e}")))?;
         }
         "lsp" => {
-            let (cfg, ckpt) = resolve_production_model(config.clone(), &args.checkpoint_path);
+            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: args.tokenizer_path,
                 context_api_url: None,
@@ -492,7 +543,7 @@ async fn run_main() -> Result<()> {
                 config,
                 device,
                 repo_root,
-                args.checkpoint_path,
+                checkpoint.unwrap_or(DEFAULT_CHECKPOINT_PATH),
                 args.batch_size,
                 args.seq_len,
                 max_files,
@@ -710,6 +761,10 @@ fn strip_fences(text: &str) -> String {
 
 async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
     match command {
+        AxiomCommand::ImportState => {
+            let source = StatePaths::resolve_with(StateScope::WorkingDir, |_| None, None);
+            crate::state_import::import(&source, &StatePaths::resolve(StateScope::User))?;
+        }
         AxiomCommand::Init(args) => {
             let (paths, mut cfg, created) = config::load_or_init_user_config()
                 .map_err(|e| candle_core::Error::Msg(format!("init failed: {e}")))?;
@@ -752,6 +807,12 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             );
             println!("[axiom] config: {}", paths.config.display());
             println!("[axiom] logs:   {}", paths.logs_dir.display());
+            // What the stdio MCP server (and `axiom run`) will use, after
+            // AXIOM_MEMORY_DIR / AXIOM_TASK_DIR / AXIOM_VIBE_PATH.
+            let state = StatePaths::resolve(StateScope::User);
+            println!("[axiom] memory: {}", state.memory_dir.display());
+            println!("[axiom] tasks:  {}", state.task_dir.display());
+            println!("[axiom] vibe:   {}", state.vibe_path.display());
 
             // Prefer a real trained production checkpoint when AXIOM_CHECKPOINT_URL
             // is configured (same convention scripts/docker_entrypoint.sh uses) --
@@ -775,14 +836,18 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
                     &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
                 )
                 .unwrap_or(Device::Cpu);
-                match bootstrap::ensure_checkpoint(DEFAULT_CHECKPOINT_PATH, device) {
+                // Next to the models, not in the working directory: init runs
+                // from anywhere, and every command finds the kernel here (see
+                // config::resolve_kernel_checkpoint).
+                let kernel = paths.kernel_path.to_string_lossy().into_owned();
+                match bootstrap::ensure_checkpoint(&kernel, device) {
                     Ok(true) => println!(
-                        "[axiom] bootstrapped a local checkpoint at {DEFAULT_CHECKPOINT_PATH} \
+                        "[axiom] bootstrapped a local checkpoint at {kernel} \
                          (small offline model — run train_tokenizer + train_semantic for the \
                          full scaled model)"
                     ),
                     Ok(false) => println!(
-                        "[axiom] checkpoint already present at {DEFAULT_CHECKPOINT_PATH} — skipping bootstrap"
+                        "[axiom] checkpoint already present at {kernel} — skipping bootstrap"
                     ),
                     Err(err) => eprintln!(
                         "[axiom] checkpoint bootstrap skipped: {err}. The proxy will boot on \
@@ -833,8 +898,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             )?;
             // Small CPU-friendly base; resolve_production_model upgrades it to
             // the scaled BPE model when the checkpoint artifacts are present.
-            let (cfg, ckpt) =
-                resolve_production_model(AxiomConfig::runtime_small(), DEFAULT_CHECKPOINT_PATH);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -862,8 +926,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) =
-                resolve_production_model(AxiomConfig::runtime_small(), DEFAULT_CHECKPOINT_PATH);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -933,8 +996,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) =
-                resolve_production_model(AxiomConfig::runtime_small(), DEFAULT_CHECKPOINT_PATH);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -1089,8 +1151,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) =
-                resolve_production_model(AxiomConfig::runtime_small(), DEFAULT_CHECKPOINT_PATH);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -1177,25 +1238,22 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
                 .ok_or_else(|| candle_core::Error::Msg("axiom run needs a command".into()))?;
             let program = program.clone();
             let args = args.to_vec();
+            // `axiom run` is started from any project, like the stdio MCP
+            // server, and what it remembers is read back through that server's
+            // axiom_recall — so it uses the same per-user state (~/.axiom).
+            let state = StatePaths::resolve(StateScope::User);
             // Opt-in persistence: AXIOM_RUN_VIBE=1 folds the run's failure
-            // history into the master vibe (AXIOM_VIBE_PATH or the default).
-            let vibe_path = (std::env::var("AXIOM_RUN_VIBE").as_deref() == Ok("1")).then(|| {
-                std::env::var("AXIOM_VIBE_PATH")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(vibe_memory::DEFAULT_VIBE_PATH))
-            });
+            // history into the master vibe (AXIOM_VIBE_PATH or ~/.axiom).
+            let vibe_path = (std::env::var("AXIOM_RUN_VIBE").as_deref() == Ok("1"))
+                .then(|| state.vibe_path.clone());
             // Learned immunity is on by default (~/.axiom/heal_memory.json);
             // AXIOM_HEAL_MEMORY overrides the path, "0"/"off" disables it.
             let heal_memory_path = heal_memory::HealMemory::default_path();
             // Opt-in: AXIOM_RUN_REMEMBER=1 writes novel healed failures into the
-            // recall memory store (AXIOM_MEMORY_DIR or the default), so the proxy
-            // can surface them into Claude's context later.
-            let remember_into =
-                (std::env::var("AXIOM_RUN_REMEMBER").as_deref() == Ok("1")).then(|| {
-                    std::env::var("AXIOM_MEMORY_DIR")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|_| std::path::PathBuf::from("checkpoints/memory"))
-                });
+            // recall memory store (AXIOM_MEMORY_DIR or ~/.axiom/memory), so
+            // axiom_recall can surface them into Claude's context later.
+            let remember_into = (std::env::var("AXIOM_RUN_REMEMBER").as_deref() == Ok("1"))
+                .then(|| state.memory_dir.clone());
             let opts = self_heal::SupervisorOptions {
                 max_restarts,
                 vibe_path,
@@ -1227,8 +1285,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) =
-                resolve_production_model(AxiomConfig::runtime_small(), DEFAULT_CHECKPOINT_PATH);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::User)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,

@@ -4,13 +4,12 @@
 //! file per scope, since edges legitimately cross scopes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::memory_store::{now_secs, MemoryRecord};
+use crate::memory_store::{append_jsonl, now_secs, read_jsonl, MemoryRecord};
 
 /// The relationship a `MemoryEdge` records between two `MemoryRecord`s.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,36 +67,20 @@ impl EdgeStore {
     pub fn append(&self, edge: &MemoryEdge) -> std::io::Result<()> {
         let mut clamped = edge.clone();
         clamped.weight = clamped.weight.clamp(0.0, 1.0);
-        let path = self.edges_path();
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-        let line = serde_json::to_string(&clamped)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        f.write_all(line.as_bytes())?;
-        f.write_all(b"\n")?;
-        Ok(())
+        append_jsonl(&self.edges_path(), &clamped)
     }
 
     /// Load every live (non-tombstoned) edge. A corrupt line is skipped
     /// (fail-open), never fatal, matching `MemoryStore::load_scope`.
     pub fn load_all(&self) -> Vec<MemoryEdge> {
-        let path = self.edges_path();
-        let Ok(file) = fs::File::open(&path) else {
-            return Vec::new();
-        };
         let mut live: Vec<MemoryEdge> = Vec::new();
         let mut tombstoned: std::collections::HashSet<(String, String, EdgeKind)> =
             std::collections::HashSet::new();
-        for line in BufReader::new(file).lines().map_while(std::io::Result::ok) {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+        for edge in read_jsonl::<MemoryEdge>(&self.edges_path()) {
+            if edge.tombstone {
+                tombstoned.insert((edge.from.clone(), edge.to.clone(), edge.kind));
             }
-            if let Ok(edge) = serde_json::from_str::<MemoryEdge>(line) {
-                if edge.tombstone {
-                    tombstoned.insert((edge.from.clone(), edge.to.clone(), edge.kind));
-                }
-                live.push(edge);
-            }
+            live.push(edge);
         }
         live.into_iter()
             .filter(|e| {
@@ -286,6 +269,8 @@ pub fn spread(
 mod tests {
     use super::*;
     use crate::memory_store::MemoryKind;
+    use std::fs::OpenOptions;
+    use std::io::Write;
 
     fn edge(from: &str, to: &str, kind: EdgeKind, weight: f32) -> MemoryEdge {
         MemoryEdge {

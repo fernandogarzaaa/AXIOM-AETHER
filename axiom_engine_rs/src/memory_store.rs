@@ -1,12 +1,13 @@
-//! Tier-2 lossless memory store: append-only JSONL, one file per scope.
+//! Tier-2 lossless memory store: append-only JSONL grouped by sanitized scope.
 //! Records carry the exact original text plus an L2-normalized embedding, so
 //! recall returns real content (never a neural hallucination).
 
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// What a memory is about. Extensible; serialized lower-case.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub struct MemoryRecord {
     pub tombstone: bool,
 }
 
-/// Append-only JSONL store rooted at a directory. One `<scope>.jsonl` per scope.
+/// Different scopes may share a filename. Each record carries its exact scope.
 pub struct MemoryStore {
     root: PathBuf,
 }
@@ -51,6 +52,38 @@ fn scope_file_stem(scope: &str) -> String {
             }
         })
         .collect()
+}
+
+pub(crate) fn append_jsonl(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    // Import replaces this file by rename. Take its stable lock before opening the inode.
+    let _lock = crate::atomic_write::lock_for_update(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    file.lock()?;
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(&line)
+}
+
+pub(crate) fn read_jsonl<T: DeserializeOwned>(path: &Path) -> impl Iterator<Item = T> {
+    let file = File::open(path).and_then(|file| {
+        file.lock_shared()?;
+        Ok(file)
+    });
+    file.into_iter()
+        .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
+        .filter_map(|line| serde_json::from_str(&line).ok())
 }
 
 impl MemoryStore {
@@ -74,13 +107,7 @@ impl MemoryStore {
 
     /// Append one record to its scope file.
     pub fn append(&self, rec: &MemoryRecord) -> std::io::Result<()> {
-        let path = self.scope_path(&rec.scope);
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-        let line = serde_json::to_string(rec)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        f.write_all(line.as_bytes())?;
-        f.write_all(b"\n")?;
-        Ok(())
+        append_jsonl(&self.scope_path(&rec.scope), rec)
     }
 
     /// Load the live records for a scope: latest-write-wins per id, with any id
@@ -88,17 +115,9 @@ impl MemoryStore {
     /// (fail-open), never fatal.
     pub fn load_scope(&self, scope: &str) -> Vec<MemoryRecord> {
         let path = self.scope_path(scope);
-        let Ok(file) = fs::File::open(&path) else {
-            return Vec::new();
-        };
-        let mut latest: std::collections::HashMap<String, MemoryRecord> =
-            std::collections::HashMap::new();
-        for line in BufReader::new(file).lines().map_while(std::io::Result::ok) {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(rec) = serde_json::from_str::<MemoryRecord>(line) {
+        let mut latest = HashMap::new();
+        for rec in read_jsonl::<MemoryRecord>(&path) {
+            if rec.scope == scope {
                 latest.insert(rec.id.clone(), rec);
             }
         }
@@ -116,11 +135,9 @@ impl MemoryStore {
         };
         let mut out = Vec::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    out.push(stem.to_string());
-                }
+            let name = entry.file_name();
+            if let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) {
+                out.push(stem.to_owned());
             }
         }
         out.sort();
@@ -135,8 +152,15 @@ impl MemoryStore {
     /// scope is known, and treat this as a fallback for legacy bare ids.
     /// `None` if not found.
     pub fn get(&self, id: &str) -> Option<MemoryRecord> {
-        for scope in self.scopes() {
-            if let Some(rec) = self.load_scope(&scope).into_iter().find(|r| r.id == id) {
+        for stem in self.scopes() {
+            let path = self.root.join(format!("{stem}.jsonl"));
+            let mut by_scope = BTreeMap::new();
+            for rec in read_jsonl::<MemoryRecord>(&path) {
+                if rec.id == id {
+                    by_scope.insert(rec.scope.clone(), rec);
+                }
+            }
+            if let Some(rec) = by_scope.into_values().find(|r| !r.tombstone) {
                 return Some(rec);
             }
         }
@@ -313,6 +337,51 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert_eq!(a[0].body, "repo A secret");
         assert_eq!(b[0].body, "repo B secret");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn colliding_project_names_keep_records_and_tombstones_separate() {
+        let root = temp_root("colliding");
+        let store = MemoryStore::open(&root).unwrap();
+        let a = "project:client.one";
+        let b = "project:client_one";
+        store.append(&rec("same", a, "repo A", vec![1.0])).unwrap();
+        store.append(&rec("same", b, "repo B", vec![1.0])).unwrap();
+        store.append(&rec("other", b, "extra", vec![1.0])).unwrap();
+
+        let loaded = store.load_scope(a);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].body, "repo A");
+        assert_eq!(store.load_scope(b).len(), 2);
+        assert!(store.load_scope("project_client_one").is_empty());
+        assert_eq!(store.get("other").unwrap().scope, b);
+
+        store.tombstone(a, "same").unwrap();
+        let reopened = MemoryStore::open(&root).unwrap();
+        assert!(reopened.load_scope(a).is_empty());
+        assert_eq!(reopened.load_scope(b).len(), 2);
+        assert_eq!(reopened.get("same").unwrap().body, "repo B");
+        reopened.tombstone(b, "same").unwrap();
+        assert!(reopened.get("same").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_preserves_an_unterminated_last_record() {
+        let root = temp_root("unterminated");
+        let store = MemoryStore::open(&root).unwrap();
+        let prior = rec("a", "personal", "before", vec![1.0]);
+        fs::write(
+            store.scope_path("personal"),
+            serde_json::to_vec(&prior).unwrap(),
+        )
+        .unwrap();
+        store
+            .append(&rec("b", "personal", "after", vec![1.0]))
+            .unwrap();
+        assert_eq!(store.get("a").unwrap().body, "before");
+        assert_eq!(store.get("b").unwrap().body, "after");
         let _ = fs::remove_dir_all(&root);
     }
 

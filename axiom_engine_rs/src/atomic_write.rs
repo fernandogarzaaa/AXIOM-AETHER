@@ -21,6 +21,23 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Hold the returned handle throughout a read-modify-replace operation.
+/// Locking the data file loses exclusion when a rename changes its inode.
+pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
+    let target = replacement_target(path)?;
+    if let Some(dir) = directory_of(&target) {
+        fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(target.with_added_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Distinguishes the scratch files of concurrent writers in one process.
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -99,10 +116,15 @@ impl Steps {
     };
 }
 
+fn replacement_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_owned()),
+        result => result,
+    }
+}
+
 fn replace(path: &Path, contents: &[u8], otherwise: Otherwise, steps: &Steps) -> io::Result<()> {
-    // Follow links, so that it is the file that is replaced and not a link to
-    // it. A path that does not exist yet is used as given.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = replacement_target(path)?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -267,6 +289,40 @@ fn sync_directory(target: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_and_its_target_share_one_update_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vibe.bin");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"first").unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let guard = lock_for_update(&alias).unwrap();
+        write_replacing_or_fail(&alias, b"second").unwrap();
+        let contender = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_added_extension("lock"))
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        guard.unlock().unwrap();
+        contender.try_lock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_link_cannot_acquire_a_different_update_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop");
+        std::os::unix::fs::symlink("loop", &path).unwrap();
+        assert!(lock_for_update(&path).is_err());
+        assert!(!path.with_added_extension("lock").exists());
+    }
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)

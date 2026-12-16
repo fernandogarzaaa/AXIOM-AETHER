@@ -140,6 +140,7 @@ ones, grouped by pillar:
 
 | File | Role |
 |---|---|
+| `state_import.rs`, `task_board.rs` | Import legacy project state and coordinate the shared task queue across MCP processes. |
 | `memory_store.rs`, `memory_recall.rs`, `graph_memory.rs` | Long-term store + recall + directed-edge graph with bounded spreading activation. |
 | `vibe_memory.rs` | Persistent fast-weight "master vibe" (EMA-merged on session drop). |
 | `belief.rs`, `provenance.rs` | `BetaBelief` peer confidence; signed-export verification. |
