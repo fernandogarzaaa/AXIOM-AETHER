@@ -1908,6 +1908,32 @@ impl Point {
     }
 
     #[test]
+    fn ranked_rust_aliases_extract_multiple_functions_on_one_line() {
+        let src = "fn caller() { café(); } fn café() {}";
+        for language in ["rust", "RS"] {
+            let out = skeletonize_ranked(src, language, None);
+            assert_eq!(out, "fn café() { … }\nfn caller() { … }");
+        }
+    }
+
+    #[test]
+    fn ranked_imports_share_a_quarter_of_the_budget_and_leave_room_for_stubs() {
+        let src = "use abc;\nuse def;\nuse xyz;\nfn short() {}\n\
+                   fn long(one: usize, two: usize, three: usize, four: usize) {}\n\
+                   fn more(one: usize, two: usize, three: usize, four: usize) {}";
+        assert_eq!(
+            skeletonize_ranked(src, "rs", Some(16)),
+            "use abc;\nuse def;\nfn short() { … }\n// long (… body elided …)\n\
+             // … 2 lower-ranked lines elided by token budget …"
+        );
+        assert_eq!(
+            skeletonize_ranked(src, "rs", Some(24)),
+            "use abc;\nuse def;\nuse xyz;\nfn short() { … }\n\
+             // long (… body elided …)\n// more (… body elided …)"
+        );
+    }
+
+    #[test]
     fn token_budget_keeps_top_symbols() {
         let src =
             "fn aaa() {\n    bbb();\n}\nfn bbb() {\n    ccc();\n}\nfn ccc() -> i32 {\n    42\n}\n";
