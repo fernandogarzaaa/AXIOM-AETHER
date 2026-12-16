@@ -734,7 +734,7 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
 }
 
 fn is_binding_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$')
+    unicode_ident::is_xid_continue(c) || c == '$'
 }
 
 /// Edge i -> j when symbol i's body mentions symbol j's name as a whole

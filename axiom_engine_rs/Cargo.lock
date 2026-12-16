@@ -214,6 +214,7 @@ dependencies = [
  "tower-lsp",
  "tree-sitter",
  "tree-sitter-rust",
+ "unicode-ident",
  "urlencoding",
  "uuid",
  "walkdir",
