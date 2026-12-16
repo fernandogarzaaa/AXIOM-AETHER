@@ -435,12 +435,17 @@ struct RealStruct { … }";
             "export /* class Fake */ function target() {",
             "target"
         ));
-        assert!(!declares("// fn target\nfn other() {}", "target"));
-        let src = format!("{caller}\nfn target<T>() {{}}");
+        assert!(!declares("// fn target() {}", "target"));
         let digest = "fn target<T>() { … }";
-        let failures = unrecovered_in_file(&src, digest, Path::new("lib.rs"));
+        // Only a caller mentions `target`: expansion lands on the caller's
+        // line, which does not declare it, so it is unrecovered.
+        let failures = unrecovered_in_file(caller, digest, Path::new("lib.rs"));
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].symbol, "target");
+        // With the generic declaration present it round-trips.
+        let src = format!("{caller}\nfn target<T>() {{}}");
+        let failures = unrecovered_in_file(&src, digest, Path::new("lib.rs"));
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

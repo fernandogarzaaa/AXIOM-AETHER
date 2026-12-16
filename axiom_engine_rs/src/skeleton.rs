@@ -624,7 +624,10 @@ fn capture_block(lines: &[&str], start: usize) -> String {
 /// that only mentions it (a caller of `id$` must not answer for `id` or `id$`).
 pub fn expand_symbol(source: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
-    find_declaration(&lines, name, |line| {
+    // The declaration pass skips commented-out code, so a declaration-shaped
+    // line in a `/* … */` block or `//` comment never answers for the symbol.
+    let code = uncommented_lines(&lines);
+    find_declaration(&lines, &code, name, |line| {
         // The binding sits before any `=`; `const int cached = target();`
         // calls `target`, it does not declare it.
         let binding = line.split('=').next().unwrap_or(line);
@@ -632,11 +635,44 @@ pub fn expand_symbol(source: &str, name: &str) -> Option<String> {
             && extract_decl_name(line).as_deref() == Some(name)
             && contains_symbol(binding, name)
     })
-    .or_else(|| find_declaration(&lines, name, |line| contains_symbol(line, name)))
+    .or_else(|| find_declaration(&lines, &lines, name, |line| contains_symbol(line, name)))
 }
 
-fn find_declaration(lines: &[&str], name: &str, matches: impl Fn(&str) -> bool) -> Option<String> {
-    for (i, line) in lines.iter().enumerate() {
+/// `lines` with comment lines blanked: `//` lines, and every line of a block
+/// comment that opens at the start of a line (`/*` … `*/`). A `/*` later on a
+/// line (e.g. inside a string like `"src/**/*.rs"`) is not treated as a comment.
+/// Blanking keeps line indices so blocks are still captured from `lines`.
+fn uncommented_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut in_block = false;
+    lines
+        .iter()
+        .map(|line| {
+            let t = line.trim_start();
+            if in_block {
+                in_block = !t.contains("*/");
+                return "";
+            }
+            if let Some(body) = t.strip_prefix("/*") {
+                in_block = !body.contains("*/");
+                return "";
+            }
+            if t.starts_with("//") {
+                return "";
+            }
+            line
+        })
+        .collect()
+}
+
+/// First declaration in `probe` (a line-aligned view of `lines`) that
+/// `matches`; the block is captured from the original `lines`.
+fn find_declaration(
+    lines: &[&str],
+    probe: &[&str],
+    name: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
+    for (i, line) in probe.iter().enumerate() {
         let t = line.trim_start();
         if (is_decl(t) || looks_like_signature(t)) && matches(line) {
             return Some(capture_block(lines, i));
@@ -903,10 +939,10 @@ fn extract_decl_name(line: &str) -> Option<String> {
     }
     // Case 1: parameter list present — name is the identifier before '('.
     if let Some(paren) = s.find('(') {
-        let before = s[..paren].trim_end();
+        // `fn target<'a, T: Into<U>>(` binds `target`: drop the trailing
+        // generic parameter list before taking the last token.
+        let before = strip_trailing_generics(s[..paren].trim_end());
         if let Some(tok) = before.split_whitespace().last() {
-            // `fn target<T>(` binds `target`, not `target<T`.
-            let tok = tok.split('<').next().unwrap_or(tok);
             let name = tok.trim_matches(|c| !is_binding_char(c));
             if !name.is_empty() && !is_decl_keyword(name) {
                 return Some(name.to_string());
@@ -979,6 +1015,28 @@ fn frozen_decl_name(line: &str) -> Option<String> {
 
 /// True if `name` is itself a declaration keyword (so `const f: fn()` yields
 /// `f`, not `fn`).
+/// `before` without a trailing balanced `<…>` list: `fn target<T, U>` ->
+/// `fn target`. Unbalanced or non-trailing angle brackets are left alone.
+fn strip_trailing_generics(before: &str) -> &str {
+    if !before.ends_with('>') {
+        return before;
+    }
+    let mut depth = 0i32;
+    for (i, c) in before.char_indices().rev() {
+        match c {
+            '>' => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return before[..i].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    before
+}
+
 fn is_decl_keyword(name: &str) -> bool {
     DECL_KEYWORDS
         .iter()
@@ -1737,6 +1795,36 @@ mod tests {
         assert_eq!(
             expand_symbol(src, "target").as_deref(),
             Some("fn target<T>() -> u8 {\n    1\n}")
+        );
+    }
+
+    #[test]
+    fn expand_symbol_binds_generic_lifetime_and_where_clause_names() {
+        for decl in [
+            "fn target<T, U>(t: T, u: U) {",
+            "pub fn target<'a, T: Into<Vec<u8>>>(x: &'a T) -> &'a T {",
+            "fn target<T>(x: T) -> T where T: Clone {",
+        ] {
+            assert_eq!(extract_decl_name(decl).as_deref(), Some("target"), "{decl}");
+            let src = format!("fn caller() {{ target(1); }}\n{decl}\n    x\n}}\n");
+            let got = expand_symbol(&src, "target").expect("must expand");
+            assert!(got.starts_with(decl), "{decl} -> {got}");
+        }
+    }
+
+    #[test]
+    fn expand_symbol_skips_commented_out_declarations() {
+        let src = "/*\nfn target() -> u8 { 0 }\n*/\n// fn target() -> u8 { 1 }\n\
+                   fn target() -> u8 {\n    // keep this comment\n    2\n}\n";
+        assert_eq!(
+            expand_symbol(src, "target").as_deref(),
+            Some("fn target() -> u8 {\n    // keep this comment\n    2\n}")
+        );
+        // A `/*` inside a string does not open a comment.
+        let glob = "const GLOB: &str = \"src/**/*.rs\";\nfn target() {\n}\n";
+        assert_eq!(
+            expand_symbol(glob, "target").as_deref(),
+            Some("fn target() {\n}")
         );
     }
 
