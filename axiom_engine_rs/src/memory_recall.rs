@@ -448,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_stage_follows_cross_scope_edges() {
+    fn graph_stage_follows_cross_scope_edges_only_within_requested_scopes() {
         let (store, root) = temp_store("graph_cross_scope");
         store
             .append(&rec("a", "personal", "A", vec![1.0, 0.0], now()))
@@ -461,6 +461,9 @@ mod tests {
             .append(&edge("a", "b", EdgeKind::DerivedFrom, 0.8))
             .unwrap();
         let hits = recall(&store, &personal(), &[1.0, 0.0], &graph_params(5, 2));
+        assert_eq!(hits.len(), 1);
+        let scopes = vec!["personal".into(), "project:zzz".into()];
+        let hits = recall(&store, &scopes, &[1.0, 0.0], &graph_params(5, 2));
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].record.id, "b");
         assert_eq!(hits[1].record.scope, "project:zzz");

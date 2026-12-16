@@ -2137,6 +2137,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recall_and_search_use_the_readers_encoder_for_legacy_records() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = StatePaths {
+            memory_dir: root.path().join("memory"),
+            task_dir: root.path().join("tasks"),
+            vibe_path: root.path().join("vibe"),
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = runtime
+            .block_on(build_context(
+                AxiomConfig::runtime_small(),
+                Device::Cpu,
+                root.path().join("missing").display().to_string(),
+                &paths,
+            ))
+            .unwrap();
+        let text = "shared decision";
+        let opposite: Vec<_> = embed_query(text, &ctx)
+            .unwrap()
+            .into_iter()
+            .map(|x| -x)
+            .collect();
+        let store = MemoryStore::open(paths.memory_dir).unwrap();
+        for (id, embedding) in [("foreign", vec![1.0; 384]), ("same_width", opposite)] {
+            store
+                .append(&MemoryRecord {
+                    id: id.into(),
+                    scope: "personal".into(),
+                    ts: 1,
+                    kind: MemoryKind::Decision,
+                    body: text.into(),
+                    embedding,
+                    drift_at_ingest: 0.0,
+                    supersedes: None,
+                    tombstone: false,
+                })
+                .unwrap();
+        }
+        let before = std::fs::read(store.scope_path("personal")).unwrap();
+        let report = recall_blocking(text, None, &ctx).unwrap();
+        assert!(
+            report.contains("id=foreign") && report.contains("id=same_width"),
+            "{report}"
+        );
+        let search = search_blocking(text, None, &ctx).unwrap();
+        assert_eq!(search["results"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(store.scope_path("personal")).unwrap(), before);
+    }
+
+    #[test]
     fn tools_list_exposes_tools_with_schemas() {
         let list = tools_list();
         let tools = list["tools"].as_array().unwrap();

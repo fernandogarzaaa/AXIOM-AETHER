@@ -221,6 +221,37 @@ mod tests {
     }
 
     #[test]
+    fn retry_finishes_an_interrupted_history_without_replacing_local_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = paths(tmp.path());
+        let dest = paths(&tmp.path().join("user"));
+        let old = MemoryStore::open(&source.memory_dir).unwrap();
+        let new = MemoryStore::open(&dest.memory_dir).unwrap();
+        let row = json!({"id":"a","scope":"personal","body":"legacy","ts":0,
+                         "kind":"decision","embedding":[],"drift_at_ingest":0.0});
+        let live = format!("{row}\n");
+        let log = old.scope_path("personal");
+        fs::write(&log, &live).unwrap();
+        old.tombstone("personal", "a").unwrap();
+        let history = fs::read(log).unwrap();
+        let path = new.scope_path("personal");
+        for end in [live.len(), live.len() + 10, history.len() - 1] {
+            fs::write(&path, &history[..end]).unwrap();
+            import(&source, &dest).unwrap();
+            assert!(new.get("a").is_none());
+            assert_eq!(fs::read(&path).unwrap(), history);
+        }
+        let edited = live.replace("legacy", "local");
+        fs::write(&path, &edited).unwrap();
+        import(&source, &dest).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        let corrupt = format!("{live}broken");
+        fs::write(&path, &corrupt).unwrap();
+        assert!(import(&source, &dest).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), corrupt);
+    }
+
+    #[test]
     fn retry_preserves_history_and_graph_deletions_in_a_shared_log() {
         let tmp = tempfile::tempdir().unwrap();
         let source = paths(tmp.path());

@@ -284,6 +284,30 @@ fn sync_directory(target: &Path) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_and_its_target_share_one_update_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vibe.bin");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"first").unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let guard = lock_for_update(&alias).unwrap();
+        write_replacing_or_fail(&alias, b"second").unwrap();
+        let contender = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_added_extension("lock"))
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        contender.try_lock().unwrap();
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()

@@ -565,3 +565,38 @@ fn retry_keeps_completed_tasks_deleted_memories_and_distinct_project_scopes() {
         TaskStatus::Pending
     );
 }
+
+#[test]
+fn compression_preserves_other_model_shapes_and_reports_pinned_conflicts() {
+    use axiom_engine::vibe_memory::MasterVibe;
+    use candle_core::{DType, Device, Tensor};
+
+    let sandbox = Sandbox::new();
+    let project = sandbox.project("compress");
+    std::fs::write(project.join("sample.rs"), "fn example() {}").unwrap();
+    let path = sandbox.home.join(".axiom/axiom_master_vibe.bin");
+    let mut other = MasterVibe::load_or_init(&path, 1, 4, &Device::Cpu, 0.9);
+    other
+        .commit_and_save(&[Tensor::eye(4, DType::F32, &Device::Cpu).unwrap()])
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let args = json!({"path":"sample.rs"});
+    let mut pinned = Server::start(&project, &sandbox.home, &[("AXIOM_VIBE_PATH", &path)]);
+    let reply = pinned.request(
+        "tools/call",
+        json!({"name":"axiom_compress_path","arguments":args}),
+    );
+    assert_eq!(reply["isError"], true);
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("AXIOM_VIBE_PATH"));
+    pinned.shut_down();
+
+    let mut shared = Server::start(&project, &sandbox.home, &[]);
+    shared.call("axiom_compress_path", args);
+    shared.shut_down();
+    let saved = path.with_extension("l2-d64.bin");
+    assert!(MasterVibe::load_or_init(&saved, 2, 64, &Device::Cpu, 0.9).is_initialized());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}

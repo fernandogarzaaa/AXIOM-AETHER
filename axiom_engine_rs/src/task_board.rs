@@ -545,6 +545,33 @@ mod tests {
     }
 
     #[test]
+    fn retry_cannot_finish_a_claim_from_another_queue() {
+        let (legacy, _legacy_dir) = tmp_board_std();
+        let (local, _local_dir) = tmp_board_std();
+        let task = legacy
+            .post_task("work", "job", None, None, 0, None)
+            .unwrap();
+        local.import_tasks(vec![task.clone()]).unwrap();
+        local
+            .claim_task("work", Some("local".into()))
+            .unwrap()
+            .unwrap();
+        legacy
+            .claim_task("work", Some("other".into()))
+            .unwrap()
+            .unwrap();
+        legacy.task_result(&task.task_id, "remote", true).unwrap();
+        assert_eq!(
+            local.import_tasks(legacy.list_tasks("work", None)).unwrap(),
+            0
+        );
+        assert!(local.task_result(&task.task_id, "local", true).unwrap());
+        let rows = local.list_tasks("work", None);
+        assert_eq!(rows[0].result.as_deref(), Some("local"));
+        assert_eq!(rows[0].claimed_by.as_deref(), Some("local"));
+    }
+
+    #[test]
     fn import_advances_once_and_repairs_old_concatenated_snapshots() {
         let (board, dir) = tmp_board_std();
         let pending = board.post_task("work", "job", None, None, 0, None).unwrap();
