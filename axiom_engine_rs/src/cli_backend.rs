@@ -758,19 +758,41 @@ mod tests {
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::Arc;
 
+            struct StopOnDrop {
+                stop: Arc<AtomicBool>,
+                threads: Vec<std::thread::JoinHandle<()>>,
+            }
+            impl StopOnDrop {
+                fn stop_and_join(mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    while let Some(thread) = self.threads.pop() {
+                        thread.join().unwrap();
+                    }
+                }
+            }
+            impl Drop for StopOnDrop {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    for thread in self.threads.drain(..) {
+                        let _ = thread.join();
+                    }
+                }
+            }
+
             const SCRIPTS: usize = 150;
             let dir = tempfile::tempdir().unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let others: Vec<_> = (0..8)
-                .map(|_| {
-                    let stop = stop.clone();
-                    std::thread::spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            let _ = Command::new("true").status();
-                        }
-                    })
-                })
-                .collect();
+            let mut others = StopOnDrop {
+                stop: Arc::new(AtomicBool::new(false)),
+                threads: Vec::with_capacity(8),
+            };
+            for _ in 0..8 {
+                let stop = others.stop.clone();
+                others.threads.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = Command::new("true").status();
+                    }
+                }));
+            }
 
             let mut refused = Vec::new();
             for n in 0..SCRIPTS {
@@ -780,10 +802,7 @@ mod tests {
                     Err(e) => refused.push(e.to_string()),
                 }
             }
-            stop.store(true, Ordering::Relaxed);
-            for other in others {
-                other.join().unwrap();
-            }
+            others.stop_and_join();
             assert!(
                 refused.is_empty(),
                 "{} of {SCRIPTS} scripts could not be run; the first: {}",
