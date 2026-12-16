@@ -12,7 +12,7 @@
 //! (recall_norm + state_hash) rides along as tiny attributes on the digest.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser, Query};
 
@@ -729,17 +729,36 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
 /// Edge i -> j when symbol i's body mentions symbol j's name as a whole
 /// identifier (heuristic reference extraction; v1, no type resolution).
 fn build_reference_graph(symbols: &[RankedSymbol]) -> Vec<Vec<usize>> {
-    let n = symbols.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        for j in 0..n {
-            if i == j || symbols[j].name.is_empty() {
-                continue;
+    let mut names = HashMap::<&[u8], (Vec<usize>, Option<usize>)>::with_capacity(symbols.len());
+    let mut fallback = Vec::new();
+    for (j, symbol) in symbols.iter().enumerate() {
+        let name = symbol.name.as_str();
+        if name.is_empty() {
+            continue;
+        }
+        if name.bytes().all(is_ident_byte) {
+            names.entry(name.as_bytes()).or_default().0.push(j);
+        } else {
+            fallback.push((j, name));
+        }
+    }
+
+    let mut adj = vec![Vec::new(); symbols.len()];
+    for (i, symbol) in symbols.iter().enumerate() {
+        let tokens = symbol.body.as_bytes().split(|&b| !is_ident_byte(b));
+        for token in tokens.filter(|t| !t.is_empty()) {
+            if let Some((targets, last_source)) = names.get_mut(token) {
+                if last_source.replace(i) != Some(i) {
+                    adj[i].extend(targets.iter().copied().filter(|&j| j != i));
+                }
             }
-            if contains_symbol(&symbols[i].body, &symbols[j].name) {
+        }
+        for &(j, name) in &fallback {
+            if i != j && contains_symbol(&symbol.body, name) {
                 adj[i].push(j);
             }
         }
+        adj[i].sort_unstable();
     }
     adj
 }
@@ -1796,6 +1815,34 @@ impl Point {
     }
 
     // --- PageRank-ranked skeletonization -----------------------------------
+
+    #[test]
+    fn reference_graph_matches_pairwise_identifier_search() {
+        let symbols: Vec<_> = [
+            ("run", "r#type() run() café() run() other_run"),
+            ("run", "run_2 rerun run2"),
+            ("r#type", "run() r#type()"),
+            ("café", "runŁ café()"),
+            ("", "café() run()"),
+            ("run_2", ""),
+        ]
+        .into_iter()
+        .map(|(name, body)| RankedSymbol {
+            name: name.into(),
+            body: body.into(),
+            signature: String::new(),
+            score: 0.0,
+        })
+        .collect();
+
+        let graph = build_reference_graph(&symbols);
+        for (i, symbol) in symbols.iter().enumerate() {
+            let expected: Vec<_> = (0..symbols.len())
+                .filter(|&j| i != j && contains_symbol(&symbol.body, &symbols[j].name))
+                .collect();
+            assert_eq!(graph[i], expected, "source {i}");
+        }
+    }
 
     #[test]
     fn pagerank_orders_by_inbound_references() {
