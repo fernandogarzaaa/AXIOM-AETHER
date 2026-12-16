@@ -10,6 +10,7 @@ use crate::chimera;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use crate::model_meta::ModelMeta;
 use candle_core::{bail, Device, Result};
 #[cfg(feature = "experimental")]
 use cli::ChimeraCommand;
@@ -65,22 +66,59 @@ fn same_checkpoint(path: &Path, installed: &Path) -> bool {
 fn resolve_production_model(
     cli_checkpoint: Option<&str>,
     scope: StateScope,
-) -> (AxiomConfig, String) {
+) -> Result<(AxiomConfig, String)> {
     let legacy = || {
-        (
+        Ok((
             AxiomConfig::runtime_small(),
-            config::resolve_kernel_checkpoint(cli_checkpoint, scope),
-        )
+            config::resolve_kernel_checkpoint(cli_checkpoint, scope)?,
+        ))
     };
     let flag = std::env::var("AXIOM_PRODUCTION_BPE").ok();
+    if flag.as_deref() == Some("0") {
+        return legacy();
+    }
     let env_ckpt = std::env::var("AXIOM_BPE_CKPT").ok();
     let env_tok = std::env::var("AXIOM_TOKENIZER").ok();
     // Only look at ~/.axiom when the decision can depend on it.
-    let installed = if env_ckpt.is_none() && env_tok.is_none() && flag.as_deref() != Some("0") {
+    let installed = if env_ckpt.is_none() && env_tok.is_none() {
         config::installed_production_model()
     } else {
         None
     };
+    if let Some(path) = cli_checkpoint {
+        if let Some(meta) = ModelMeta::load_checked(path).map_err(candle_core::Error::Msg)? {
+            if let Some(name) = Path::new(&meta.tokenizer).file_name() {
+                let sibling = Path::new(path).with_file_name(name);
+                let tokenizer = match env_tok {
+                    Some(t) => PathBuf::from(t),
+                    None if sibling.try_exists()? => sibling,
+                    None => installed.map(|m| m.tokenizer).unwrap_or(sibling),
+                };
+                if !tokenizer.is_file() {
+                    bail!("checkpoint {path} needs tokenizer {name:?}; set AXIOM_TOKENIZER to its path");
+                }
+                config::validate_checkpoint_install(
+                    Path::new(path),
+                    &tokenizer,
+                    Path::new(&ModelMeta::sidecar_path(path)),
+                )?;
+                env::set_var("AXIOM_TOKENIZER", tokenizer);
+                env::set_var("AXIOM_BPE_CKPT", path);
+                eprintln!(
+                    "[axiom] PRODUCTION MODEL = BPE (vocab {}, d_model {}, n_layers {}); checkpoint {path}",
+                    meta.vocab_size, meta.d_model, meta.n_layers
+                );
+            }
+            let cfg = AxiomConfig {
+                d_model: meta.d_model,
+                n_layers: meta.n_layers,
+                vocab_size: meta.vocab_size,
+                lr_inner: meta.lr_inner,
+                norm_eps: meta.norm_eps,
+            };
+            return Ok((cfg, path.to_owned()));
+        }
+    }
     let (ckpt, bpe, auto) = match config::select_production_model(
         flag.as_deref(),
         (env_ckpt.as_deref(), env_tok.as_deref()),
@@ -115,15 +153,14 @@ fn resolve_production_model(
             std::env::set_var("AXIOM_BPE_CKPT", &ckpt);
             // Prefer dims from the checkpoint sidecar so any baked size loads;
             // fall back to the original 256/4 when no sidecar is present.
-            let (d_model, n_layers, lr_inner, norm_eps) =
-                match crate::model_meta::ModelMeta::load_checked(&ckpt) {
-                    Ok(Some(m)) => (m.d_model, m.n_layers, m.lr_inner, m.norm_eps),
-                    Ok(None) => (256, 4, 1e-3, 1e-6),
-                    Err(e) => {
-                        eprintln!("[axiom] {e} — staying on legacy model");
-                        return legacy();
-                    }
-                };
+            let (d_model, n_layers, lr_inner, norm_eps) = match ModelMeta::load_checked(&ckpt) {
+                Ok(Some(m)) => (m.d_model, m.n_layers, m.lr_inner, m.norm_eps),
+                Ok(None) => (256, 4, 1e-3, 1e-6),
+                Err(e) => {
+                    eprintln!("[axiom] {e} — staying on legacy model");
+                    return legacy();
+                }
+            };
             eprintln!(
                 "[axiom] PRODUCTION MODEL = BPE (vocab {vocab}, d_model {d_model}, n_layers {n_layers}); checkpoint {ckpt}"
             );
@@ -134,7 +171,7 @@ fn resolve_production_model(
                 lr_inner,
                 norm_eps,
             };
-            (cfg, ckpt)
+            Ok((cfg, ckpt))
         }
         Err(e) => {
             eprintln!("[axiom] failed to load tokenizer '{bpe}' ({e}) — staying on legacy model");
@@ -444,14 +481,14 @@ async fn run_main() -> Result<()> {
             let pipeline = InferencePipeline::with_checkpoint_and_options(
                 config,
                 device,
-                config::resolve_kernel_checkpoint(checkpoint, StateScope::WorkingDir),
+                config::resolve_kernel_checkpoint(checkpoint, StateScope::WorkingDir)?,
                 runtime,
             )?;
             let output = pipeline.generate(&prompt, args.max_new_tokens)?;
             println!("{output}");
         }
         "server" => {
-            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::WorkingDir);
+            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::WorkingDir)?;
             server::run_server(&args.host, args.port, cfg, &ckpt, device)
                 .await
                 .map_err(|e| candle_core::Error::Msg(format!("server startup failed: {e}")))?;
@@ -460,13 +497,13 @@ async fn run_main() -> Result<()> {
             // Native MCP server over JSON-RPC 2.0 stdio. Runs as a dedicated
             // process (separate from the HTTP proxy) so stdout stays a pure
             // protocol channel; all diagnostics go to stderr.
-            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::User);
+            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::User)?;
             mcp_stdio::run_stdio_server(cfg, device, ckpt)
                 .await
                 .map_err(|e| candle_core::Error::Msg(format!("mcp server failed: {e}")))?;
         }
         "lsp" => {
-            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::WorkingDir);
+            let (cfg, ckpt) = resolve_production_model(checkpoint, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: args.tokenizer_path,
                 context_api_url: None,
@@ -861,7 +898,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             )?;
             // Small CPU-friendly base; resolve_production_model upgrades it to
             // the scaled BPE model when the checkpoint artifacts are present.
-            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -889,7 +926,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -959,7 +996,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -1114,7 +1151,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::WorkingDir)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,
@@ -1248,7 +1285,7 @@ async fn handle_axiom_command(command: AxiomCommand) -> Result<()> {
             let device = device_from_str(
                 &std::env::var("AXIOM_DEVICE").unwrap_or_else(|_| "cpu".to_string()),
             )?;
-            let (cfg, ckpt) = resolve_production_model(None, StateScope::User);
+            let (cfg, ckpt) = resolve_production_model(None, StateScope::User)?;
             let runtime = InferenceRuntimeOptions {
                 tokenizer_path: std::env::var("AXIOM_TOKENIZER").ok(),
                 context_api_url: None,

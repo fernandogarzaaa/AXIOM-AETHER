@@ -228,9 +228,12 @@ impl StatePaths {
 /// neither present the preferred path is returned (the pipeline then starts
 /// from random weights, as before). An explicit `--checkpoint` is returned
 /// unchanged.
-pub fn resolve_kernel_checkpoint(cli_checkpoint: Option<&str>, scope: StateScope) -> String {
+pub fn resolve_kernel_checkpoint(
+    cli_checkpoint: Option<&str>,
+    scope: StateScope,
+) -> io::Result<String> {
     let user = AxiomPaths::discover().ok().map(|p| p.kernel_path);
-    resolve_kernel_with(cli_checkpoint, scope, user.as_deref(), |p| p.is_file())
+    resolve_kernel_with(cli_checkpoint, scope, user.as_deref(), Path::try_exists)
 }
 
 /// [`resolve_kernel_checkpoint`] with the home and filesystem passed in.
@@ -238,23 +241,27 @@ pub fn resolve_kernel_with(
     cli_checkpoint: Option<&str>,
     scope: StateScope,
     user_kernel: Option<&Path>,
-    exists: impl Fn(&Path) -> bool,
-) -> String {
+    exists: impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<String> {
     if let Some(path) = cli_checkpoint {
-        return path.to_string();
+        return Ok(path.to_string());
     }
     let cwd = Path::new(DEFAULT_CHECKPOINT_PATH);
-    let order: Vec<&Path> = match (scope, user_kernel) {
-        (_, None) => vec![cwd],
-        (StateScope::User, Some(u)) => vec![u, cwd],
-        (StateScope::WorkingDir, Some(u)) => vec![cwd, u],
+    let (first, second) = match (scope, user_kernel) {
+        (StateScope::User, Some(u)) => (u, Some(cwd)),
+        _ => (cwd, user_kernel),
     };
-    order
-        .iter()
-        .find(|p| exists(p))
-        .unwrap_or(&order[0])
-        .to_string_lossy()
-        .into_owned()
+    for path in std::iter::once(first).chain(second) {
+        if exists(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot inspect checkpoint {}: {e}", path.display()),
+            )
+        })? {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(first.to_string_lossy().into_owned())
 }
 
 /// A note for a user whose memory is still in the working directory from an
@@ -1534,13 +1541,13 @@ mod tests {
     fn kernel_lookup_prefers_the_scope_location_and_falls_back() {
         let user = PathBuf::from("/h/.axiom/models/axiom_kernel_v1.safetensors");
         let cwd = Path::new(DEFAULT_CHECKPOINT_PATH);
-        let both = |_: &Path| true;
-        let only_user = |p: &Path| p == user.as_path();
-        let only_cwd = |p: &Path| p == cwd;
-        let none = |_: &Path| false;
+        let both = |_: &Path| Ok(true);
+        let only_user = |p: &Path| Ok(p == user.as_path());
+        let only_cwd = |p: &Path| Ok(p == cwd);
+        let none = |_: &Path| Ok(false);
         let user_s = user.to_string_lossy().into_owned();
-        let pick = |scope, exists: &dyn Fn(&Path) -> bool| {
-            resolve_kernel_with(None, scope, Some(&user), exists)
+        let pick = |scope, exists: &dyn Fn(&Path) -> io::Result<bool>| {
+            resolve_kernel_with(None, scope, Some(&user), exists).unwrap()
         };
 
         assert_eq!(pick(StateScope::User, &both), user_s);
@@ -1549,14 +1556,22 @@ mod tests {
         assert_eq!(pick(StateScope::WorkingDir, &both), DEFAULT_CHECKPOINT_PATH);
         assert_eq!(pick(StateScope::WorkingDir, &only_user), user_s);
         assert_eq!(pick(StateScope::WorkingDir, &none), DEFAULT_CHECKPOINT_PATH);
+        let denied = resolve_kernel_with(None, StateScope::User, Some(&user), |path| {
+            if path == user {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         // No home: the working-directory file, as before.
         assert_eq!(
-            resolve_kernel_with(None, StateScope::User, None, none),
+            resolve_kernel_with(None, StateScope::User, None, none).unwrap(),
             DEFAULT_CHECKPOINT_PATH
         );
         // An explicit --checkpoint is never replaced.
         assert_eq!(
-            resolve_kernel_with(Some("my.bin"), StateScope::User, Some(&user), both),
+            resolve_kernel_with(Some("my.bin"), StateScope::User, Some(&user), both).unwrap(),
             "my.bin"
         );
         assert_eq!(
@@ -1565,7 +1580,8 @@ mod tests {
                 StateScope::User,
                 Some(&user),
                 both
-            ),
+            )
+            .unwrap(),
             DEFAULT_CHECKPOINT_PATH
         );
     }

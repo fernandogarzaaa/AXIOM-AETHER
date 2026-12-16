@@ -211,6 +211,14 @@ impl TaskBoard {
             let mut log = TaskLog::read(&path)?;
             let mut dirty = log.had_duplicates;
             for task in incoming.rows {
+                // A result from a separate board cannot complete a local claim.
+                if log
+                    .positions
+                    .get(&(task.channel.clone(), task.task_id.clone()))
+                    .is_some_and(|&i| log.rows[i].status == TaskStatus::Claimed)
+                {
+                    continue;
+                }
                 if log.merge(task) {
                     changed += 1;
                     dirty = true;

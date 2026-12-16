@@ -54,7 +54,11 @@ fn scope_file_stem(scope: &str) -> String {
         .collect()
 }
 
-pub(crate) fn open_append_locked(path: &Path) -> io::Result<File> {
+pub(crate) fn append_jsonl(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    // Import replaces this file by rename. Take its stable lock before opening the inode.
+    let _lock = crate::atomic_write::lock_for_update(path)?;
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -68,16 +72,8 @@ pub(crate) fn open_append_locked(path: &Path) -> io::Result<File> {
         if last != *b"\n" {
             file.write_all(b"\n")?;
         }
-        file.rewind()?;
     }
-    Ok(file)
-}
-
-pub(crate) fn append_jsonl(path: &Path, record: &impl Serialize) -> io::Result<()> {
-    let mut line =
-        serde_json::to_vec(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    line.push(b'\n');
-    open_append_locked(path)?.write_all(&line)
+    file.write_all(&line)
 }
 
 pub(crate) fn read_jsonl<T: DeserializeOwned>(path: &Path) -> impl Iterator<Item = T> {

@@ -119,10 +119,27 @@ Each variable, when set, wins over the default:
 | Master vibe (`axiom_compress_path`) | `~/.axiom/axiom_master_vibe.bin` | `AXIOM_VIBE_PATH` |
 | Small offline model (`axiom init`) | `~/.axiom/models/axiom_kernel_v1.safetensors` | `--checkpoint` |
 
-Memory scoped `personal` (the default) is shared by every project;
-`project:<name>` scopes keep repo-specific memory apart inside the same store.
-`axiom run` uses the same locations, so what it remembers with
-`AXIOM_RUN_REMEMBER=1` is what `axiom_recall` finds.
+Share a store only among clients you trust equally. Any client using it can
+select a memory scope, list task channels and report a result for a claimed
+task by ID. Project names, channels and agent labels organize the data. They
+do not authenticate a caller. Use separate stores or OS accounts when clients
+need different permissions.
+
+Recall searches `personal` plus the requested project scope, including for
+graph neighbors. The reader embeds stored text with its own model and caches
+the vectors in memory. A first search may take longer when many records are
+present. Without a usable query vector, search can still find exact text.
+This also applies to notes saved by `axiom run` with `AXIOM_RUN_REMEMBER=1`.
+
+The default master vibe preserves a compatible existing file. Different model
+shapes can use separate files such as `axiom_master_vibe.l4-d256.bin`.
+An explicit `AXIOM_VIBE_PATH` always selects that file. Compression reports an
+error if it cannot save the session there.
+
+When copying a trained checkpoint, keep its `<stem>.meta.json` alongside it
+so `--checkpoint` can read its dimensions. For a named tokenizer, set
+`AXIOM_TOKENIZER` or place it beside the checkpoint. The installed tokenizer
+can also serve as a fallback when its name and vocabulary match.
 
 The HTTP server (`axiom --mode server`, including its `/mcp` route) is
 unchanged: it still resolves these paths relative to the directory it is
@@ -144,14 +161,17 @@ and the master vibe. It writes to the same locations as the stdio server,
 including any overrides in the table above. Leave the overrides unset to
 import into `~/.axiom/`.
 
-You can repeat the command. Existing memory IDs within a scope and existing
-graph relationships keep their history, including deletions. Tasks merge by
-channel and ID. A completed task stays completed and a claimed task keeps
-its owner on a retry. The first master vibe wins.
+You can repeat the command. Each updated log is replaced atomically. A retry
+can finish an exact prefix of a source history while preserving local edits
+and deletions. Tasks merge by channel and ID. A completed task stays completed,
+and a local claim can only be finished on the destination board. The first
+master vibe wins.
 
-The command leaves the originals in place. Check `axiom_recall` and
-`axiom_list_tasks` before archiving them. The HTTP server still uses the
-project files by default.
+Keep the original queue offline after import. The command leaves the source
+files in place, so restarting workers on both copies can run a task twice.
+Before restarting HTTP or other legacy workers, set their `AXIOM_TASK_DIR`
+to the same absolute destination as stdio. Check `axiom_recall` and
+`axiom_list_tasks` before archiving the originals.
 
 To keep using a project-local store instead, set the variable to an absolute
 path in the server's `env`, for example

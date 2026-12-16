@@ -21,6 +21,7 @@
 //!   fast-weights; a loss spike past the baseline threshold returns
 //!   `isError: true` to signal architectural deviation.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,6 +29,7 @@ use std::time::Instant;
 
 use candle_core::{Device, Tensor};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::config::{AxiomConfig, StatePaths, StateScope};
@@ -36,7 +38,7 @@ use crate::context_compressor::{
 };
 use crate::embedder::{embed_text, EmbeddingModel};
 use crate::inference::InferencePipeline;
-use crate::memory_recall::{recall, RecallParams};
+use crate::memory_recall::{candidates, rank, should_recall, Query, RecallHit, RecallParams};
 use crate::memory_store::{now_secs, MemoryKind, MemoryRecord, MemoryStore};
 use crate::session_awareness::AwarenessStore;
 use crate::vibe_memory::MasterVibe;
@@ -54,6 +56,9 @@ const ADAPT_WINDOW_TOKENS: usize = MAX_ADAPT_CHUNK_TOKENS;
 /// Cap on tokens scored by `axiom_evaluate_drift` (bounds compute per call).
 const DRIFT_MAX_TOKENS: usize = 512;
 
+const MAX_CACHED_EMBEDDINGS: usize = 4096;
+type EmbeddingCache = HashMap<[u8; 32], Vec<f32>>;
+
 /// Shared engine context handed to every tool invocation.
 #[derive(Clone)]
 pub struct McpContext {
@@ -61,6 +66,8 @@ pub struct McpContext {
     vibe: Arc<Mutex<MasterVibe>>,
     /// Tier-2 lossless memory store (Phase 2.0): JSONL records per scope.
     memory: Arc<Mutex<MemoryStore>>,
+    /// Vectors from this context's encoder only, keyed by the exact body digest.
+    embeddings: Arc<Mutex<EmbeddingCache>>,
     /// Trained contrastive embedder (Phase 2.0.1); None → pipeline TTT fallback.
     embedder: Option<Arc<EmbeddingModel>>,
     /// When true, new tool sessions start from the master vibe instead of
@@ -127,11 +134,35 @@ pub async fn build_context(
         .map_err(|e| format!("failed to assemble inference pipeline: {e}"))?
     };
 
-    let vibe = MasterVibe::at_path_with_env_decay(
-        &state.vibe_path,
-        config.n_layers,
-        config.d_model,
-        &device,
+    let load_vibe = |path: &Path| {
+        MasterVibe::at_path_with_env_decay(path, config.n_layers, config.d_model, &device)
+    };
+    let path = &state.vibe_path;
+    let shared_default = !std::env::var("AXIOM_VIBE_PATH").is_ok_and(|v| !v.trim().is_empty())
+        && crate::config::AxiomPaths::discover().is_ok_and(|home| home.vibe_path == *path);
+    let vibe = if shared_default {
+        let small = AxiomConfig::runtime_small();
+        let shape = path.with_extension(format!("l{}-d{}.bin", config.n_layers, config.d_model));
+        let is_small = config.n_layers == small.n_layers && config.d_model == small.d_model;
+        // Preserve compatible imports. New shapes use distinct files even if
+        // two different models start before either has committed a session.
+        if shape.exists() || (!is_small && !path.exists()) {
+            load_vibe(&shape)
+        } else {
+            let original = load_vibe(path);
+            if original.is_initialized() || !path.exists() {
+                original
+            } else {
+                load_vibe(&shape)
+            }
+        }
+    } else {
+        load_vibe(path)
+    };
+    eprintln!(
+        "[mcp] task board at {}; master vibe at {}",
+        state.task_dir.display(),
+        vibe.path().display()
     );
     let prime = std::env::var("AXIOM_VIBE_PRIME")
         .map(|v| v == "1")
@@ -180,6 +211,7 @@ pub async fn build_context(
         pipeline: Arc::new(RwLock::new(pipeline)),
         vibe: Arc::new(Mutex::new(vibe)),
         memory: Arc::new(Mutex::new(memory)),
+        embeddings: Arc::default(),
         embedder,
         prime,
         drift_threshold,
@@ -215,11 +247,6 @@ pub async fn run_stdio_server(
     // per-user (~/.axiom) unless AXIOM_MEMORY_DIR / AXIOM_TASK_DIR /
     // AXIOM_VIBE_PATH say otherwise.
     let state = StatePaths::resolve(StateScope::User);
-    eprintln!(
-        "[mcp] task board at {}; master vibe at {}",
-        state.task_dir.display(),
-        state.vibe_path.display()
-    );
     // Point a user upgrading from the working-directory default at their
     // old records (it is the default that moved, not their explicit choice).
     let memory_var_set = std::env::var("AXIOM_MEMORY_DIR").is_ok_and(|v| !v.trim().is_empty());
@@ -1666,14 +1693,11 @@ fn compress_path_blocking(path: &str, ctx: &McpContext) -> Result<String, String
     .map_err(|e| e.to_string())?;
 
     // Explicit merge trigger: fold this session into the persistent master vibe.
-    match ctx.vibe.lock() {
-        Ok(mut vibe) => {
-            if let Err(e) = vibe.commit_and_save(&states) {
-                eprintln!("[mcp] vibe commit skipped: {e}");
-            }
-        }
-        Err(_) => eprintln!("[mcp] vibe lock poisoned; commit skipped"),
-    }
+    ctx.vibe
+        .lock()
+        .map_err(|_| "master vibe lock poisoned".to_string())?
+        .commit_and_save(&states)
+        .map_err(|e| format!("could not persist master vibe ({e}). Check AXIOM_VIBE_PATH or choose a separate writable file for this model."))?;
 
     eprintln!(
         "[mcp] compressed {file_count} file(s) / {tokens_processed} tokens from {path} \
@@ -1839,14 +1863,24 @@ fn remember_blocking(
         .lock()
         .map_err(|_| "memory lock poisoned".to_string())?;
     store.append(&rec).map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = ctx.embeddings.lock() {
+        if cache.len() < MAX_CACHED_EMBEDDINGS {
+            cache.insert(Sha256::digest(text).into(), rec.embedding);
+        }
+    }
     Ok(format!(
         "remembered id={id} scope={scope} (salience drift={drift:.2})"
     ))
 }
 
-/// `axiom_recall` worker. Embeds the query and searches `personal` ∪ optional
-/// project scope, returning a readable list of exact stored bodies + ids.
-fn recall_blocking(query: &str, scope: Option<&str>, ctx: &McpContext) -> Result<String, String> {
+fn recall_hits(
+    query: &str,
+    scope: Option<&str>,
+    ctx: &McpContext,
+) -> Result<Vec<RecallHit>, String> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let q_emb = embed_query(query, ctx)?;
 
     let mut scopes = vec!["personal".to_string()];
@@ -1859,7 +1893,40 @@ fn recall_blocking(query: &str, scope: Option<&str>, ctx: &McpContext) -> Result
         .memory
         .lock()
         .map_err(|_| "memory lock poisoned".to_string())?;
-    let hits = recall(&store, &scopes, &q_emb, &RecallParams::default());
+    let mut pool = candidates(&store, &scopes);
+    let params = RecallParams::default();
+    if !should_recall(&q_emb) {
+        // An untrained checkpoint can produce all zeros. Only literal matches
+        // have a meaningful score in this case.
+        return Ok(rank(&store, pool, Query::Exact(query), &params));
+    }
+
+    // Persisted vectors have no encoder identity. Even equal widths can be
+    // incompatible. Reuse only embeddings generated by this reader and keep
+    // only bodies in the current live snapshot, never raw text or deleted rows.
+    let mut cache = ctx
+        .embeddings
+        .lock()
+        .map_err(|_| "embedding cache lock poisoned")?;
+    let mut live = EmbeddingCache::new();
+    for record in &mut pool {
+        let key: [u8; 32] = Sha256::digest(&record.body).into();
+        record.embedding = match cache.get(&key).or_else(|| live.get(&key)) {
+            Some(v) => v.clone(),
+            None => embed_query(&record.body, ctx)?,
+        };
+        if live.len() < MAX_CACHED_EMBEDDINGS {
+            live.entry(key).or_insert_with(|| record.embedding.clone());
+        }
+    }
+    *cache = live;
+    Ok(rank(&store, pool, Query::Vector(&q_emb), &params))
+}
+
+/// `axiom_recall` worker. Embeds the query and searches `personal` ∪ optional
+/// project scope, returning a readable list of exact stored bodies + ids.
+fn recall_blocking(query: &str, scope: Option<&str>, ctx: &McpContext) -> Result<String, String> {
+    let hits = recall_hits(query, scope, ctx)?;
     if hits.is_empty() {
         return Ok("no relevant memories found".to_string());
     }
@@ -1966,18 +2033,7 @@ fn title_for(body: &str) -> String {
 /// `{"results":[{"id","title","url"}]}` — the shape the standard ChatGPT search
 /// tool expects. Empty `results` when nothing matches (not an error).
 fn search_blocking(query: &str, scope: Option<&str>, ctx: &McpContext) -> Result<Value, String> {
-    let q_emb = embed_query(query, ctx)?;
-    let mut scopes = vec!["personal".to_string()];
-    if let Some(s) = scope {
-        if s != "personal" {
-            scopes.push(s.to_string());
-        }
-    }
-    let store = ctx
-        .memory
-        .lock()
-        .map_err(|_| "memory lock poisoned".to_string())?;
-    let hits = recall(&store, &scopes, &q_emb, &RecallParams::default());
+    let hits = recall_hits(query, scope, ctx)?;
     let results: Vec<Value> = hits
         .iter()
         .map(|h| {
@@ -2124,7 +2180,6 @@ fn tool_structured_result(structured: Value, is_error: bool) -> Value {
 
 /// Short stable id derived from a path, for session labelling.
 fn short_hash(s: &str) -> String {
-    use sha2::{Digest, Sha256};
     let digest = Sha256::digest(s.as_bytes());
     format!(
         "{:x}{:x}{:x}{:x}",
@@ -2138,18 +2193,40 @@ mod tests {
 
     #[test]
     fn recall_and_search_use_the_readers_encoder_for_legacy_records() {
+        check_shared_recall(true);
+    }
+
+    #[test]
+    fn recall_and_search_without_a_kernel_can_find_literal_matches() {
+        check_shared_recall(false);
+    }
+
+    fn check_shared_recall(trained: bool) {
         let root = tempfile::tempdir().unwrap();
         let paths = StatePaths {
             memory_dir: root.path().join("memory"),
             task_dir: root.path().join("tasks"),
             vibe_path: root.path().join("vibe"),
         };
+        let checkpoint = root.path().join("kernel.bin").display().to_string();
+        if trained {
+            crate::train::AxiomTrainer::with_settings(
+                AxiomConfig::runtime_small(),
+                Device::Cpu,
+                &checkpoint,
+                8,
+                32,
+            )
+            .unwrap()
+            .run_training_epochs(1, 3)
+            .unwrap();
+        }
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ctx = runtime
             .block_on(build_context(
                 AxiomConfig::runtime_small(),
                 Device::Cpu,
-                root.path().join("missing").display().to_string(),
+                checkpoint,
                 &paths,
             ))
             .unwrap();
@@ -2159,6 +2236,9 @@ mod tests {
             .into_iter()
             .map(|x| -x)
             .collect();
+        if trained {
+            assert!(should_recall(&opposite));
+        }
         let store = MemoryStore::open(paths.memory_dir).unwrap();
         for (id, embedding) in [("foreign", vec![1.0; 384]), ("same_width", opposite)] {
             store
@@ -2184,6 +2264,10 @@ mod tests {
         let search = search_blocking(text, None, &ctx).unwrap();
         assert_eq!(search["results"].as_array().unwrap().len(), 2);
         assert_eq!(std::fs::read(store.scope_path("personal")).unwrap(), before);
+        store.tombstone("personal", "foreign").unwrap();
+        let hits = search_blocking(text, None, &ctx).unwrap();
+        assert_eq!(hits["results"].as_array().unwrap().len(), 1);
+        assert_eq!(hits["results"][0]["id"], "personal:same_width");
     }
 
     #[test]

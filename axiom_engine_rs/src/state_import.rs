@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::config::StatePaths;
 use crate::graph_memory::{EdgeKind, MemoryEdge};
-use crate::memory_store::{open_append_locked, MemoryRecord, MemoryStore};
+use crate::memory_store::{MemoryRecord, MemoryStore};
 use crate::task_board::{TaskBoard, TaskEntry};
 
 #[derive(Eq, Hash, PartialEq)]
@@ -70,27 +70,72 @@ fn read_rows<T>(dir: &Path, parse: impl Fn(&str) -> io::Result<T>) -> io::Result
 }
 
 fn append_unseen_histories(path: &Path, rows: Vec<(Key, String)>) -> io::Result<usize> {
-    let mut file = open_append_locked(path)?;
-    let mut existing = HashSet::new();
-    for line in BufReader::new(&file).lines() {
-        let line = line?;
-        if !line.trim().is_empty() {
-            existing.insert(key(&line)?);
+    let _lock = crate::atomic_write::lock_for_update(path)?;
+    let mut snapshot = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    // Resume a legacy append only where the destination is an exact prefix
+    // of that key's source history. A local edit or tombstone wins.
+    let mut histories = HashMap::<_, Vec<_>>::new();
+    for (id, line) in &rows {
+        histories.entry(id).or_default().push(line.as_str());
+    }
+    let mut seen = HashMap::<Key, usize>::new();
+    let mut tail = 0;
+    for bytes in snapshot.split_inclusive(|&b| b == b'\n') {
+        let parsed = std::str::from_utf8(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            .and_then(|line| {
+                let line = line.trim_end_matches(['\r', '\n']);
+                if line.trim().is_empty() {
+                    return Ok(());
+                }
+                let id = key(line)?;
+                if let Some(history) = histories.get(&id) {
+                    let n = seen.entry(id).or_default();
+                    if history.get(*n) == Some(&line) {
+                        *n += 1;
+                    } else {
+                        *n = history.len();
+                    }
+                }
+                Ok(())
+            });
+        if let Err(err) = parsed {
+            if bytes.ends_with(b"\n") {
+                return Err(err);
+            }
+            tail = bytes.len();
         }
     }
-    let mut batch = String::new();
     let mut count = 0;
+    let mut batch = Vec::new();
     for (id, line) in rows {
-        if !existing.contains(&id) {
-            batch.push_str(&line);
-            batch.push('\n');
-            count += 1;
+        if let Some(n) = seen.get_mut(&id) {
+            if *n > 0 {
+                *n -= 1;
+                continue;
+            }
         }
+        batch.extend_from_slice(line.as_bytes());
+        batch.push(b'\n');
+        count += 1;
     }
-    let original_len = file.metadata()?.len();
-    if let Err(err) = file.write_all(batch.as_bytes()) {
-        file.set_len(original_len)?;
-        return Err(err);
+    if !batch.starts_with(&snapshot[snapshot.len() - tail..]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete destination row differs from source",
+        ));
+    }
+    if count > 0 || (!snapshot.is_empty() && !snapshot.ends_with(b"\n")) {
+        snapshot.truncate(snapshot.len() - tail);
+        if !snapshot.is_empty() && !snapshot.ends_with(b"\n") {
+            snapshot.push(b'\n');
+        }
+        snapshot.extend_from_slice(&batch);
+        crate::atomic_write::write_replacing_or_fail(path, &snapshot)?;
     }
     Ok(count)
 }
@@ -132,6 +177,10 @@ pub(crate) fn import(source: &StatePaths, dest: &StatePaths) -> io::Result<()> {
     let updated = if tasks.is_empty() {
         0
     } else {
+        eprintln!(
+            "Keep the source queue retired. Point all workers at AXIOM_TASK_DIR={}",
+            dest.task_dir.display()
+        );
         TaskBoard::open(&dest.task_dir)?.import_tasks(tasks)?
     };
     let vibe = copy_vibe(&source.vibe_path, &dest.vibe_path)?;

@@ -6,10 +6,10 @@
 //! (`graph_memory`), seeded by the direct hits, which appends up to
 //! `max_extra` live graph-neighbour records after the direct hits (flagged
 //! `via_graph`). Graph hits never displace or reorder a direct hit, and edges
-//! may cross scopes. Returns real stored records — never neural
+//! may cross between requested scopes. Returns real stored records — never neural
 //! reconstructions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::graph_memory::{edges_from_records, spread, Adjacency, EdgeStore, SpreadParams};
 use crate::memory_store::{top_k, MemoryRecord, MemoryStore};
@@ -86,25 +86,48 @@ pub fn recall(
         return Vec::new();
     }
 
-    // Gather the union of all requested scopes.
-    let mut pool: Vec<MemoryRecord> = Vec::new();
-    for scope in scopes {
-        pool.extend(store.load_scope(scope));
-    }
+    rank(
+        store,
+        candidates(store, scopes),
+        Query::Vector(query_embedding),
+        params,
+    )
+}
 
+pub(crate) fn candidates(store: &MemoryStore, scopes: &[String]) -> Vec<MemoryRecord> {
+    scopes.iter().flat_map(|s| store.load_scope(s)).collect()
+}
+
+pub(crate) enum Query<'a> {
+    Vector(&'a [f32]),
+    Exact(&'a str),
+}
+
+pub(crate) fn rank(
+    store: &MemoryStore,
+    mut pool: Vec<MemoryRecord>,
+    query: Query<'_>,
+    params: &RecallParams,
+) -> Vec<RecallHit> {
     // Supersedes edges are derived from the full pool, before the filter below.
-    let mut pool_edges = if params.graph.is_some() {
-        edges_from_records(&pool)
-    } else {
-        Vec::new()
-    };
+    let graph_inputs = params.graph.as_ref().map(|graph| {
+        let scoped: HashSet<String> = pool.iter().map(|r| r.id.clone()).collect();
+        (graph, scoped, edges_from_records(&pool))
+    });
 
     // Drop any record that a present record supersedes.
     let superseded: HashSet<String> = pool.iter().filter_map(|r| r.supersedes.clone()).collect();
     pool.retain(|r| !superseded.contains(&r.id));
 
     // Rank by cosine, apply the score floor, cap at k.
-    let ranked = top_k(query_embedding, &pool, params.k.max(1) * 2);
+    let ranked = match query {
+        Query::Vector(embedding) => top_k(embedding, &pool, params.k.saturating_mul(2)),
+        Query::Exact(text) => pool
+            .iter()
+            .filter(|r| r.body == text)
+            .map(|r| (1.0, r))
+            .collect(),
+    };
     let mut hits: Vec<RecallHit> = ranked
         .into_iter()
         .filter(|(score, _)| *score >= params.min_score)
@@ -125,11 +148,13 @@ pub fn recall(
     hits.truncate(params.k);
 
     // Stage 3: graph neighbours of the direct hits.
-    if let Some(graph) = &params.graph {
+    if let Some((graph, scoped, mut pool_edges)) = graph_inputs {
         if !hits.is_empty() {
             if let Ok(edge_store) = EdgeStore::open(store.root()) {
                 let mut edges = edge_store.load_all();
                 edges.append(&mut pool_edges);
+                let live: HashMap<_, _> = pool.iter().map(|r| (r.id.as_str(), r)).collect();
+                edges.retain(|e| scoped.contains(&e.from) && scoped.contains(&e.to));
                 let adj = Adjacency::build(&edges);
                 let seeds: Vec<(String, f32)> = hits
                     .iter()
@@ -144,21 +169,12 @@ pub fn recall(
                     if direct.contains(&id) {
                         continue;
                     }
-                    // `load_scope`/`get` already exclude tombstoned records.
-                    let record = pool
-                        .iter()
-                        .find(|r| r.id == id)
-                        .cloned()
-                        .or_else(|| store.get(&id));
-                    let Some(record) = record else {
+                    let Some(&record) = live.get(id.as_str()) else {
                         continue;
                     };
-                    if record.tombstone || superseded.contains(&record.id) {
-                        continue;
-                    }
                     extra.push(RecallHit {
                         score: activation,
-                        record,
+                        record: record.clone(),
                         via_graph: true,
                     });
                 }
@@ -445,6 +461,31 @@ mod tests {
         assert_eq!(hits[0].record.id, "a");
         assert!(!hits[0].via_graph);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_matches_cannot_reach_another_hit_through_an_unselected_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(root.path()).unwrap();
+        for (id, scope) in [("a", "personal"), ("b", "project:zzz"), ("c", "personal")] {
+            store
+                .append(&rec(id, scope, id, Vec::new(), now()))
+                .unwrap();
+        }
+        let edges = EdgeStore::open(store.root()).unwrap();
+        for id in ["a", "c"] {
+            edges
+                .append(&edge(id, "b", EdgeKind::DerivedFrom, 1.0))
+                .unwrap();
+        }
+        let hits = rank(
+            &store,
+            candidates(&store, &personal()),
+            Query::Exact("a"),
+            &graph_params(5, 2),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, "a");
     }
 
     #[test]

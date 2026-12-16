@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Hold the returned handle throughout a read-modify-replace operation.
 /// Locking the data file loses exclusion when a rename changes its inode.
 pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
-    if let Some(dir) = directory_of(path) {
+    let target = replacement_target(path)?;
+    if let Some(dir) = directory_of(&target) {
         fs::create_dir_all(dir)?;
     }
     let file = OpenOptions::new()
@@ -32,7 +33,7 @@ pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path.with_added_extension("lock"))?;
+        .open(target.with_added_extension("lock"))?;
     file.lock()?;
     Ok(file)
 }
@@ -115,10 +116,15 @@ impl Steps {
     };
 }
 
+fn replacement_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_owned()),
+        result => result,
+    }
+}
+
 fn replace(path: &Path, contents: &[u8], otherwise: Otherwise, steps: &Steps) -> io::Result<()> {
-    // Follow links, so that it is the file that is replaced and not a link to
-    // it. A path that does not exist yet is used as given.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = replacement_target(path)?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -304,7 +310,7 @@ mod tests {
             contender.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
-        drop(guard);
+        guard.unlock().unwrap();
         contender.try_lock().unwrap();
     }
 
