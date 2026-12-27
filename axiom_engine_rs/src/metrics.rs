@@ -632,6 +632,8 @@ mod tests {
             .expect("RSS value must parse");
         #[cfg(target_os = "linux")]
         assert!(rss_value > 0, "rendered RSS must be positive on Linux");
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(rss_value, 0, "RSS is unmeasured off Linux");
         let memory_line = rendered
             .lines()
             .find(|line| line.starts_with("axiom_session_memory_bytes "))

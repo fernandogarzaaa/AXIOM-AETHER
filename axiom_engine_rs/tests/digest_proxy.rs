@@ -416,6 +416,84 @@ async fn digest_only_touches_the_newest_turn_when_cache_control_present() {
     let _ = fs::remove_dir_all(&cvm_dir);
 }
 
+/// The text of the paged `tool_result` block in a forwarded request, whether
+/// its content is a string or an array of text parts.
+fn forwarded_tool_result_text(request: &Value) -> String {
+    let block = request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .find(|b| b["type"] == "tool_result")
+        .unwrap_or_else(|| panic!("no tool_result forwarded: {request}"));
+    match &block["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("unexpected tool_result content: {other}"),
+    }
+}
+
+/// A page admitted on one turn is replayed by `reapply_stubs` when the client
+/// resends the original text later in the session. Both must forward the same
+/// bytes or the cached prefix breaks. The generic TypeScript helper below is
+/// ranked differently by the current and the frozen ranker.
+#[tokio::test]
+async fn admitted_page_replays_to_the_same_bytes() {
+    let _guard = env_lock().lock().await;
+    std::env::set_var("AXIOM_CVM_DIGEST", "skeleton");
+    let _cleanup = EnvVarGuard(&["AXIOM_CVM_DIGEST", "AXIOM_CVM_DIGEST_THRESHOLD_TOKENS"]);
+
+    let cvm_dir = cvm_tempdir("admit-replay");
+    let (upstream, capture, _task) = start_capturing_upstream().await;
+    let state = build_state(upstream, &cvm_dir).await;
+    let app = create_router(state);
+
+    let heavy = format!(
+        "function caller() {{ return identity(1); }}\n\
+         function identity<T>(x: T) {{ return x; }}\n// {}",
+        "padding ".repeat(4000)
+    );
+    let session_id = "digest-admit-replay";
+    let body = json!({
+        "model": "claude-sonnet-5",
+        "max_tokens": 16,
+        "session_id": session_id,
+        "tools": [{"name": "axiom_expand"}],
+        "messages": [
+            {"role": "user", "content": "please read this file"},
+            tool_result_message(&heavy),
+        ],
+    });
+    assert_eq!(
+        post_json(&app, "/v1/messages", body).await.0,
+        StatusCode::OK
+    );
+    let admitted = {
+        let captured = capture.requests.lock().unwrap();
+        forwarded_tool_result_text(&captured[0])
+    };
+    assert!(admitted.contains("AXIOM-PAGE-END"), "{admitted}");
+
+    let store = axiom_engine::cvm_store::CvmStore::open(&cvm_dir).expect("reopen store");
+    let replayed = axiom_engine::rebase::reapply_stubs(
+        &[tool_result_message(&heavy)],
+        &store,
+        session_id,
+        false,
+    );
+    let replayed = replayed[0]["content"][0]["content"]
+        .as_str()
+        .expect("replayed block is a string");
+    assert_eq!(replayed, admitted);
+
+    let _ = fs::remove_dir_all(&cvm_dir);
+}
+
 #[tokio::test]
 async fn digest_skipped_when_expand_tool_absent() {
     // P0 safety gate: if axiom_expand is not in the request's tools[], the

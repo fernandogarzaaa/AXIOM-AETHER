@@ -57,7 +57,6 @@ use crate::context_compressor::{
     should_retry_uncompressed, CompressionControls, CompressorConfig, MemoryFingerprint,
     SessionStates, TttSessionStore,
 };
-use crate::digest::Digestor;
 use crate::dwe::{
     extract_delta_fragment, record_applied_fragment, record_rejected_fragment, DweBus, DweTelemetry,
 };

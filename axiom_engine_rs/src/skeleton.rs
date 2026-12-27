@@ -12,7 +12,7 @@
 //! (recall_norm + state_hash) rides along as tiny attributes on the digest.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser, Query};
 
@@ -562,7 +562,11 @@ fn contains_symbol(line: &str, name: &str) -> bool {
 }
 
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    is_ascii_ident_char(char::from(b))
+}
+
+fn is_ascii_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// Capture a declaration's full block starting at `start`. Brace-delimited blocks
@@ -615,19 +619,70 @@ fn capture_block(lines: &[&str], start: usize) -> String {
 /// no declaration of that symbol is found. This is the retrieval half of the
 /// skeleton round-trip: the digest drops bodies, and the proxy can expand any one
 /// back on demand from the stored source.
+///
+/// A keyword declaration of `name` wins over an earlier signature-like line
+/// that only mentions it (a caller of `id$` must not answer for `id` or `id$`).
 pub fn expand_symbol(source: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
+    // The declaration pass skips commented-out code, so a declaration-shaped
+    // line in a `/* … */` block or `//` comment never answers for the symbol.
+    let code = uncommented_lines(&lines);
+    find_declaration(&lines, &code, name, |line| {
+        // The binding sits before any `=`; `const int cached = target();`
+        // calls `target`, it does not declare it.
+        let binding = line.split('=').next().unwrap_or(line);
+        is_decl(line.trim_start())
+            && extract_decl_name(line).as_deref() == Some(name)
+            && contains_symbol(binding, name)
+    })
+    .or_else(|| find_declaration(&lines, &lines, name, |line| contains_symbol(line, name)))
+}
+
+/// `lines` with comment lines blanked: `//` lines, and every line of a block
+/// comment that opens at the start of a line (`/*` … `*/`). A `/*` later on a
+/// line (e.g. inside a string like `"src/**/*.rs"`) is not treated as a comment.
+/// Blanking keeps line indices so blocks are still captured from `lines`.
+fn uncommented_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut in_block = false;
+    lines
+        .iter()
+        .map(|line| {
+            let t = line.trim_start();
+            if in_block {
+                in_block = !t.contains("*/");
+                return "";
+            }
+            if let Some(body) = t.strip_prefix("/*") {
+                in_block = !body.contains("*/");
+                return "";
+            }
+            if t.starts_with("//") {
+                return "";
+            }
+            line
+        })
+        .collect()
+}
+
+/// First declaration in `probe` (a line-aligned view of `lines`) that
+/// `matches`; the block is captured from the original `lines`.
+fn find_declaration(
+    lines: &[&str],
+    probe: &[&str],
+    name: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
+    for (i, line) in probe.iter().enumerate() {
         let t = line.trim_start();
-        if (is_decl(t) || looks_like_signature(t)) && contains_symbol(line, name) {
-            return Some(capture_block(&lines, i));
+        if (is_decl(t) || looks_like_signature(t)) && matches(line) {
+            return Some(capture_block(lines, i));
         }
         // Module-level constants (e.g. `RISK_ORDER = {...}`): the digest
         // shows only `RISK_ORDER = …`, so expansion must return the full
         // assignment including a multi-line value.
         if let Some(const_name) = is_module_constant(line, t) {
             if const_name == name {
-                return Some(capture_constant_block(&lines, i));
+                return Some(capture_constant_block(lines, i));
             }
         }
     }
@@ -705,6 +760,9 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
     }
     let nf = n as f64;
     let mut rank = vec![1.0 / nf; n];
+    if adj.iter().all(Vec::is_empty) {
+        return rank;
+    }
     let teleport = (1.0 - damping) / nf;
     for _ in 0..iterations {
         let mut next = vec![teleport; n];
@@ -726,20 +784,50 @@ fn pagerank(adj: &[Vec<usize>], damping: f64, iterations: usize) -> Vec<f64> {
     rank
 }
 
+pub(crate) fn is_binding_char(c: char) -> bool {
+    unicode_ident::is_xid_continue(c) || c == '$'
+}
+
 /// Edge i -> j when symbol i's body mentions symbol j's name as a whole
 /// identifier (heuristic reference extraction; v1, no type resolution).
-fn build_reference_graph(symbols: &[RankedSymbol]) -> Vec<Vec<usize>> {
-    let n = symbols.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        for j in 0..n {
-            if i == j || symbols[j].name.is_empty() {
-                continue;
+fn build_reference_graph(symbols: &[RankedSymbol], ascii: bool) -> Vec<Vec<usize>> {
+    let is_ident = |c: char| {
+        if ascii {
+            is_ascii_ident_char(c)
+        } else {
+            is_binding_char(c)
+        }
+    };
+    let mut names = HashMap::<&str, (Vec<usize>, Option<usize>)>::with_capacity(symbols.len());
+    let mut fallback = Vec::new();
+    for (j, symbol) in symbols.iter().enumerate() {
+        let name = symbol.name.as_str();
+        if name.is_empty() {
+            continue;
+        }
+        if name.chars().all(is_ident) {
+            names.entry(name).or_default().0.push(j);
+        } else {
+            fallback.push((j, name));
+        }
+    }
+
+    let mut adj = vec![Vec::new(); symbols.len()];
+    for (i, symbol) in symbols.iter().enumerate() {
+        let tokens = symbol.body.split(|c| !is_ident(c));
+        for token in tokens.filter(|t| !t.is_empty()) {
+            if let Some((targets, last_source)) = names.get_mut(token) {
+                if last_source.replace(i) != Some(i) {
+                    adj[i].extend(targets.iter().copied().filter(|&j| j != i));
+                }
             }
-            if contains_symbol(&symbols[i].body, &symbols[j].name) {
+        }
+        for &(j, name) in &fallback {
+            if i != j && contains_symbol(&symbol.body, name) {
                 adj[i].push(j);
             }
         }
+        adj[i].sort_unstable();
     }
     adj
 }
@@ -835,31 +923,27 @@ fn extract_symbols_rust(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
 /// Heuristic declaration name from a source line, mirroring `is_decl`'s
 /// prefix stripping. `fn add(a: i32)` -> `add`; `class Foo:` -> `Foo`.
 fn extract_decl_name(line: &str) -> Option<String> {
-    let mut s = line.trim_start();
-    // Strip stacked visibility/async prefixes (same as is_decl).
-    loop {
-        let mut changed = false;
-        for p in VIS_PREFIXES {
-            if let Some(rest) = s.strip_prefix(p) {
-                s = rest.trim_start();
-                changed = true;
-            }
-        }
-        if let Some(rest) = s.strip_prefix("pub(") {
-            if let Some(i) = rest.find(')') {
-                s = rest[i + 1..].trim_start();
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
+    let s = strip_decl_prefix(line.trim_start());
+    let binding = if let Some(rest) = s.strip_prefix("function ") {
+        rest.split_once(['<', '('])
+    } else {
+        s.strip_prefix("const ")
+            .and_then(|rest| rest.split_once(['=', ':']))
+            .filter(|(_, tail)| !tail.starts_with(':'))
+    };
+    if let Some((name, _)) = binding {
+        let name = name.trim();
+        if !name.is_empty() && name.chars().all(is_binding_char) {
+            return Some(name.to_string());
         }
     }
     // Case 1: parameter list present — name is the identifier before '('.
     if let Some(paren) = s.find('(') {
-        let before = s[..paren].trim_end();
+        // `fn target<'a, T: Into<U>>(` binds `target`: drop the trailing
+        // generic parameter list before taking the last token.
+        let before = strip_trailing_generics(s[..paren].trim_end());
         if let Some(tok) = before.split_whitespace().last() {
-            let name = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let name = tok.trim_matches(|c| !is_binding_char(c));
             if !name.is_empty() && !is_decl_keyword(name) {
                 return Some(name.to_string());
             }
@@ -868,6 +952,43 @@ fn extract_decl_name(line: &str) -> Option<String> {
     }
     // Case 2: no parens, or keyword fallback — first identifier after the
     // declaration keyword. Skip `impl<...>` generics.
+    for kw in DECL_KEYWORDS {
+        if let Some(rest) = s.strip_prefix(kw) {
+            let rest = if kw == "impl<" {
+                rest.split_once('>')?.1
+            } else {
+                rest
+            };
+            let mut toks = rest.split_whitespace();
+            let mut tok = toks.next()?;
+            if tok.starts_with('<') {
+                while !tok.contains('>') {
+                    tok = toks.next()?;
+                }
+                tok = toks.next()?;
+            }
+            let name = tok.trim_matches(|c| !is_binding_char(c));
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `extract_decl_name` as of d5d3c1a: ASCII identifiers only, no generic-aware
+/// `function`/`const` binding. Frozen rebase previews must keep these names.
+fn frozen_decl_name(line: &str) -> Option<String> {
+    let mut s = strip_decl_prefix(line.trim_start());
+    if let Some(paren) = s.find('(') {
+        let before = s[..paren].trim_end();
+        if let Some(tok) = before.split_whitespace().last() {
+            let name = tok.trim_matches(|c| !is_ascii_ident_char(c));
+            if !name.is_empty() && !is_decl_keyword(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
     if let Some(rest) = s.strip_prefix("impl<") {
         if let Some(gt) = rest.find('>') {
             s = rest[gt + 1..].trim_start();
@@ -883,7 +1004,7 @@ fn extract_decl_name(line: &str) -> Option<String> {
                 }
                 tok = toks.next()?;
             }
-            let name = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let name = tok.trim_matches(|c| !is_ascii_ident_char(c));
             if !name.is_empty() {
                 return Some(name.to_string());
             }
@@ -894,6 +1015,28 @@ fn extract_decl_name(line: &str) -> Option<String> {
 
 /// True if `name` is itself a declaration keyword (so `const f: fn()` yields
 /// `f`, not `fn`).
+/// `before` without a trailing balanced `<…>` list: `fn target<T, U>` ->
+/// `fn target`. Unbalanced or non-trailing angle brackets are left alone.
+fn strip_trailing_generics(before: &str) -> &str {
+    if !before.ends_with('>') {
+        return before;
+    }
+    let mut depth = 0i32;
+    for (i, c) in before.char_indices().rev() {
+        match c {
+            '>' => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return before[..i].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    before
+}
+
 fn is_decl_keyword(name: &str) -> bool {
     DECL_KEYWORDS
         .iter()
@@ -902,7 +1045,7 @@ fn is_decl_keyword(name: &str) -> bool {
 
 /// Extract (imports, declarations) with the language-agnostic line heuristic
 /// used by `build_digest`'s non-Rust path. Bodies come from `capture_block`.
-fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
+fn extract_symbols_generic(heavy: &str, frozen: bool) -> (Vec<String>, Vec<RankedSymbol>) {
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
     let lines: Vec<&str> = heavy.lines().collect();
@@ -927,7 +1070,12 @@ fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
             if !seen.insert(signature.clone()) {
                 continue;
             }
-            let name = extract_decl_name(line).unwrap_or_default();
+            let name = if frozen {
+                frozen_decl_name(line)
+            } else {
+                extract_decl_name(line)
+            };
+            let name = name.unwrap_or_default();
             let body = capture_block(&lines, i);
             symbols.push(RankedSymbol {
                 name,
@@ -965,17 +1113,32 @@ fn extract_symbols_generic(heavy: &str) -> (Vec<String>, Vec<RankedSymbol>) {
 /// Imports always lead (deduped, source order); declarations follow sorted by
 /// score descending. At least one line is emitted whenever there is content.
 ///
-/// This is additive: `build_digest` and `expand_symbol` are untouched.
+/// This is additive: `build_digest` is untouched.
 pub fn skeletonize_ranked(text: &str, language: &str, token_budget: Option<usize>) -> String {
-    let (imports, mut symbols) =
-        if language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs") {
-            extract_symbols_rust(text)
-        } else {
-            extract_symbols_generic(text)
-        };
+    rank_skeleton(text, language, token_budget, false)
+}
+
+/// `skeletonize_ranked` with the d5d3c1a ranking rules: ASCII identifier
+/// boundaries and `frozen_decl_name`. Rebase previews are regenerated on every
+/// replay and must match the bytes already forwarded, across versions.
+pub(crate) fn skeletonize_ranked_frozen(
+    text: &str,
+    language: &str,
+    token_budget: Option<usize>,
+) -> String {
+    rank_skeleton(text, language, token_budget, true)
+}
+
+fn rank_skeleton(text: &str, language: &str, token_budget: Option<usize>, frozen: bool) -> String {
+    let rust = language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs");
+    let (imports, mut symbols) = if rust {
+        extract_symbols_rust(text)
+    } else {
+        extract_symbols_generic(text, frozen)
+    };
 
     if !symbols.is_empty() {
-        let adj = build_reference_graph(&symbols);
+        let adj = build_reference_graph(&symbols, rust || frozen);
         let scores = pagerank(&adj, 0.85, 20);
         for (sym, sc) in symbols.iter_mut().zip(scores.iter()) {
             sym.score = *sc;
@@ -994,20 +1157,10 @@ pub fn skeletonize_ranked(text: &str, language: &str, token_budget: Option<usize
     // Cap imports at 25% of budget so declarations (the ranked content)
     // always get room. Without a budget, emit all imports.
     let import_budget = token_budget.map(|b| b / 4);
-    let mut import_used = 0usize;
     for imp in &imports {
-        let t = approx_tokens(imp);
-        if let Some(ibudget) = import_budget {
-            // Skip oversized imports even if first: don't let one long
-            // `use` line consume the budget needed for ranked declarations.
-            if import_used + t > ibudget {
-                elided += 1;
-                continue;
-            }
-            import_used += t;
-        }
-        if let Some(budget) = token_budget {
-            if used + t > budget && !out.is_empty() {
+        if let Some(limit) = import_budget {
+            let t = approx_tokens(imp);
+            if used + t > limit {
                 elided += 1;
                 continue;
             }
@@ -1608,6 +1761,74 @@ mod tests {
     }
 
     #[test]
+    fn expand_symbol_prefers_the_declaration_over_an_earlier_call() {
+        let src = "fn load() {\n    verify(x).map_err(|e| {\n        e\n    });\n}\n\
+                   fn verify(x: u8) -> u8 {\n    x\n}\n";
+        assert_eq!(
+            expand_symbol(src, "verify").as_deref(),
+            Some("fn verify(x: u8) -> u8 {\n    x\n}")
+        );
+        let mention_only = "fn load() {\n    verify(x).map_err(|e| {\n        e\n    });\n}\n";
+        assert_eq!(
+            expand_symbol(mention_only, "verify").as_deref(),
+            Some("    verify(x).map_err(|e| {\n        e\n    });")
+        );
+    }
+
+    #[test]
+    fn expand_symbol_does_not_answer_with_an_initializer_call() {
+        let src = "int target() {\n    return 7;\n}\nconst int cached = target();\n";
+        assert_eq!(
+            expand_symbol(src, "target").as_deref(),
+            Some("int target() {\n    return 7;\n}")
+        );
+        let ts = "const cached = target();\nexport const target = (x = 1) => x;\n";
+        assert_eq!(
+            expand_symbol(ts, "target").as_deref(),
+            Some("export const target = (x = 1) => x;")
+        );
+    }
+
+    #[test]
+    fn expand_symbol_binds_a_generic_rust_function_before_a_comment() {
+        let src = "fn caller() { target::<u8>(); }\nfn target<T>() -> u8 {\n    1\n}\n/*\nfn target() is documented here\n*/\n";
+        assert_eq!(
+            expand_symbol(src, "target").as_deref(),
+            Some("fn target<T>() -> u8 {\n    1\n}")
+        );
+    }
+
+    #[test]
+    fn expand_symbol_binds_generic_lifetime_and_where_clause_names() {
+        for decl in [
+            "fn target<T, U>(t: T, u: U) {",
+            "pub fn target<'a, T: Into<Vec<u8>>>(x: &'a T) -> &'a T {",
+            "fn target<T>(x: T) -> T where T: Clone {",
+        ] {
+            assert_eq!(extract_decl_name(decl).as_deref(), Some("target"), "{decl}");
+            let src = format!("fn caller() {{ target(1); }}\n{decl}\n    x\n}}\n");
+            let got = expand_symbol(&src, "target").expect("must expand");
+            assert!(got.starts_with(decl), "{decl} -> {got}");
+        }
+    }
+
+    #[test]
+    fn expand_symbol_skips_commented_out_declarations() {
+        let src = "/*\nfn target() -> u8 { 0 }\n*/\n// fn target() -> u8 { 1 }\n\
+                   fn target() -> u8 {\n    // keep this comment\n    2\n}\n";
+        assert_eq!(
+            expand_symbol(src, "target").as_deref(),
+            Some("fn target() -> u8 {\n    // keep this comment\n    2\n}")
+        );
+        // A `/*` inside a string does not open a comment.
+        let glob = "const GLOB: &str = \"src/**/*.rs\";\nfn target() {\n}\n";
+        assert_eq!(
+            expand_symbol(glob, "target").as_deref(),
+            Some("fn target() {\n}")
+        );
+    }
+
+    #[test]
     fn expand_symbol_returns_full_constant_value() {
         let txt = "RISK_ORDER = {\n    \"low\": 1,\n    \"high\": 3,\n}\ndef helper():\n    pass\n";
         let expanded = expand_symbol(txt, "RISK_ORDER").expect("must expand");
@@ -1800,6 +2021,34 @@ impl Point {
     // --- PageRank-ranked skeletonization -----------------------------------
 
     #[test]
+    fn reference_graph_matches_pairwise_identifier_search() {
+        let symbols: Vec<_> = [
+            ("run", "r#type() run() café() run() other_run"),
+            ("run", "run_2 rerun run2"),
+            ("r#type", "run() r#type()"),
+            ("café", "runŁ café()"),
+            ("", "café() run()"),
+            ("run_2", ""),
+        ]
+        .into_iter()
+        .map(|(name, body)| RankedSymbol {
+            name: name.into(),
+            body: body.into(),
+            signature: String::new(),
+            score: 0.0,
+        })
+        .collect();
+
+        let graph = build_reference_graph(&symbols, true);
+        for (i, symbol) in symbols.iter().enumerate() {
+            let expected: Vec<_> = (0..symbols.len())
+                .filter(|&j| i != j && contains_symbol(&symbol.body, &symbols[j].name))
+                .collect();
+            assert_eq!(graph[i], expected, "source {i}");
+        }
+    }
+
+    #[test]
     fn pagerank_orders_by_inbound_references() {
         // 0 -> 1, 0 -> 2, 1 -> 2 : node 2 has the most inbound references.
         let adj = vec![vec![1, 2], vec![2], vec![]];
@@ -1849,6 +2098,32 @@ impl Point {
     }
 
     #[test]
+    fn ranked_rust_aliases_extract_multiple_functions_on_one_line() {
+        let src = "fn caller() { café(); } fn café() {}";
+        for language in ["rust", "RS"] {
+            let out = skeletonize_ranked(src, language, None);
+            assert_eq!(out, "fn café() { … }\nfn caller() { … }");
+        }
+    }
+
+    #[test]
+    fn ranked_imports_share_a_quarter_of_the_budget_and_leave_room_for_stubs() {
+        let src = "use abc;\nuse def;\nuse xyz;\nfn short() {}\n\
+                   fn long(one: usize, two: usize, three: usize, four: usize) {}\n\
+                   fn more(one: usize, two: usize, three: usize, four: usize) {}";
+        assert_eq!(
+            skeletonize_ranked(src, "rs", Some(16)),
+            "use abc;\nuse def;\nfn short() { … }\n// long (… body elided …)\n\
+             // … 2 lower-ranked lines elided by token budget …"
+        );
+        assert_eq!(
+            skeletonize_ranked(src, "rs", Some(24)),
+            "use abc;\nuse def;\nuse xyz;\nfn short() { … }\n\
+             // long (… body elided …)\n// more (… body elided …)"
+        );
+    }
+
+    #[test]
     fn token_budget_keeps_top_symbols() {
         let src =
             "fn aaa() {\n    bbb();\n}\nfn bbb() {\n    ccc();\n}\nfn ccc() -> i32 {\n    42\n}\n";
@@ -1880,6 +2155,141 @@ impl Point {
     }
 
     #[test]
+    fn ranked_keeps_referenced_typescript_bindings_before_callers() {
+        for (name, declaration) in [
+            ("identity", "function identity<T>(x: T) { return x; }"),
+            (
+                "select",
+                "export async function select<T extends Base>(x: T) { return x; }",
+            ),
+            ("answer", "const answer = compute();"),
+            ("format", "export const format = (x: number) => String(x);"),
+        ] {
+            let src = format!("function caller() {{ return {name}; }}\n{declaration}");
+            let out = skeletonize_ranked(&src, "ts", Some(5));
+            assert!(out.lines().next().unwrap().contains(name), "{out}");
+        }
+    }
+
+    #[test]
+    fn ranked_keeps_dollar_and_unicode_names_distinct_from_ascii_substrings() {
+        for language in ["ts", "js", ""] {
+            for name in [
+                "$id",
+                "id$",
+                "πid",
+                "idπ",
+                "id\u{301}",
+                "id\u{ff3f}",
+                "id\u{200c}",
+                "id\u{200d}",
+            ] {
+                let src = format!(
+                    "function caller() {{ return {name}(42); }}\n\
+                     function id() {{ return 0; }}\n\
+                     function {name}(x) {{ return x; }}"
+                );
+                let out = skeletonize_ranked(&src, language, Some(5));
+                assert!(
+                    out.starts_with(&format!("function {name}(")),
+                    "{language} {name}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ranked_preserves_unicode_at_python_name_boundaries() {
+        for name in ["café", "πsum", "π", "cafe\u{301}"] {
+            let src =
+                format!("def caller():\n    return {name}(42)\ndef cafe(n):\n    return 0\ndef {name}(n):\n    return n\n");
+            let out = skeletonize_ranked(&src, "python", Some(5));
+            assert!(out.starts_with(&format!("def {name}(")), "{out}");
+        }
+    }
+
+    #[test]
+    fn frozen_decl_name_keeps_the_d5d3c1a_names() {
+        for (line, expected) in [
+            ("function identity<T>(x: T) {", Some("identity<T")),
+            ("function $id(x) {", Some("id")),
+            ("const f: fn() = g;", Some("f")),
+            ("struct <T, U> Pair {", Some("Pair")),
+            ("impl<A> class X {", Some("X")),
+            ("impl<T> Point {", None),
+            ("class Foo:", Some("Foo")),
+        ] {
+            assert_eq!(frozen_decl_name(line).as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn frozen_ranking_reproduces_the_d5d3c1a_bytes() {
+        // Golden output of `skeletonize_ranked` at d5d3c1a, with a 5-token
+        // budget and unbounded. Rebase previews replay through
+        // `skeletonize_ranked_frozen` and must never drift.
+        for (src, language, tight, full) in [
+            (
+                "function caller() { return $id(42); }\nfunction id() { return 0; }\nfunction $id(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction $id(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return id$(42); }\nfunction id() { return 0; }\nfunction id$(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction id$(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return πid(42); }\nfunction id() { return 0; }\nfunction πid(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction πid(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return idπ(42); }\nfunction id() { return 0; }\nfunction idπ(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction idπ(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return id\u{301}(42); }\nfunction id() { return 0; }\nfunction id\u{301}(x) { return x; }",
+                "ts",
+                "function id() { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function id() { … }\nfunction id\u{301}(x) { … }\nfunction caller() { … }",
+            ),
+            (
+                "function caller() { return café(42); }\nfunction id() { return 0; }\nfunction café(x) { return x; }",
+                "ts",
+                "function café(x) { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "function café(x) { … }\nfunction caller() { … }\nfunction id() { … }",
+            ),
+            (
+                "function caller() { return identity(1); }\nfunction identity<T>(x: T) { return x; }",
+                "ts",
+                "function caller() { … }\n// … 1 lower-ranked lines elided by token budget …",
+                "function caller() { … }\nfunction identity<T>(x: T) { … }",
+            ),
+            (
+                "impl<T> Point {\n}\nclass Point { x() { return Point; } }\nfunction use_point() { return Point; }",
+                "",
+                "impl<T> Point { … }\n// … 2 lower-ranked lines elided by token budget …",
+                "impl<T> Point { … }\nclass Point { … }\nfunction use_point() { … }",
+            ),
+            (
+                "def caller():\n    return café(42)\ndef cafe(n):\n    return 0\ndef café(n):\n    return n\n",
+                "python",
+                "def café(n):\n// … 2 lower-ranked lines elided by token budget …",
+                "def café(n):\ndef caller():\ndef cafe(n):",
+            ),
+        ] {
+            assert_eq!(skeletonize_ranked_frozen(src, language, Some(5)), tight, "{src}");
+            assert_eq!(skeletonize_ranked_frozen(src, language, None), full, "{src}");
+        }
+    }
+
+    #[test]
     fn ranked_prose_falls_back_to_excerpt() {
         let para = "The quarterly report shows revenue grew. ".repeat(80);
         let out = skeletonize_ranked(&para, "english", None);
@@ -1893,6 +2303,30 @@ impl Point {
             Some("add".to_string())
         );
         assert_eq!(extract_decl_name("class Foo:"), Some("Foo".to_string()));
+        for (declaration, expected) in [
+            ("const int *find_item(int id = 0) {", "find_item"),
+            ("type Callback = fn()", "Callback"),
+            ("impl <T, U> Pair {", "Pair"),
+            ("impl<T> Point {", "Point"),
+        ] {
+            assert_eq!(
+                extract_decl_name(declaration).as_deref(),
+                Some(expected),
+                "{declaration}"
+            );
+        }
+        assert_eq!(
+            extract_decl_name("const std::string label() {"),
+            Some("label".to_string())
+        );
+        assert_eq!(
+            extract_decl_name("function $id<T>(x: T) {"),
+            Some("$id".to_string())
+        );
+        assert_eq!(
+            extract_decl_name("const π = Math.acos(-1);"),
+            Some("π".to_string())
+        );
         assert_eq!(
             extract_decl_name("    async handle(req, res) {"),
             Some("handle".to_string())
